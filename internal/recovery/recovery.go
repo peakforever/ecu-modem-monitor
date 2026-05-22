@@ -1,0 +1,338 @@
+package recovery
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"ecu-modem-monitor/internal/config"
+	"ecu-modem-monitor/internal/modem"
+)
+
+const (
+	ActionNone       = "none"
+	ActionRedial     = "redial"
+	ActionQMIDial    = "qmi_dial"
+	ActionCFUNReset  = "cfun_reset"
+	ActionCFUNCycle  = "cfun_cycle"
+	ActionCFUNFlight = "cfun_flight_cycle"
+	ActionFaultLog   = "fault_log"
+)
+
+type Input struct {
+	State        string
+	Snapshot     modem.Snapshot
+	FailureCount int
+}
+
+type Engine struct {
+	cfg           config.Config
+	logger        *slog.Logger
+	atProber      modem.ATProber
+	commandRunner func(context.Context, []string) error
+	commandOutput func(context.Context, []string) (string, error)
+	lookPath      func(string) (string, error)
+	sleep         func(time.Duration)
+	dnsPath       string
+}
+
+type qmiSettings struct {
+	IPAddress    string
+	PrefixLength string
+	Gateway      string
+	PrimaryDNS   string
+	SecondaryDNS string
+	MTU          string
+}
+
+func NewEngine(cfg config.Config, logger *slog.Logger) *Engine {
+	return &Engine{
+		cfg:           cfg,
+		logger:        logger,
+		atProber:      modem.SerialATProber{},
+		commandRunner: runCommand,
+		commandOutput: runCommandOutput,
+		lookPath:      exec.LookPath,
+		sleep:         time.Sleep,
+		dnsPath:       "/run/ecu/modem-monitor/resolv.conf",
+	}
+}
+
+func (e *Engine) Recover(ctx context.Context, input Input) (string, error) {
+	if input.State == "Disabled" || input.State == "Connected" {
+		return ActionNone, nil
+	}
+
+	switch input.Snapshot.Mode {
+	case config.ModeQMI:
+		return e.recoverCellular(ctx, input)
+	case config.ModeECM:
+		return e.recoverCellular(ctx, input)
+	default:
+		return ActionNone, nil
+	}
+}
+
+func (e *Engine) recoverCellular(ctx context.Context, input Input) (string, error) {
+	if input.Snapshot.FaultType == modem.FaultTypeModemHardware {
+		return ActionNone, nil
+	}
+	if input.FailureCount >= e.cfg.CFUNResetAfter {
+		return e.cfunReset(ctx, input)
+	}
+	switch input.Snapshot.FaultType {
+	case modem.FaultTypeSIM:
+		return e.cfunCycle(ctx, input)
+	case modem.FaultTypeMobileNetwork:
+		return e.cfunFlightCycle(ctx, input)
+	case modem.FaultTypeLocalNetwork:
+		return ActionRedial, e.dialECM(ctx, input.Snapshot.Interface)
+	case modem.FaultTypeQMIDial:
+		return ActionQMIDial, e.dialQMI(ctx, input.Snapshot)
+	case modem.FaultTypeECMInit:
+		return ActionNone, nil
+	}
+	if input.Snapshot.SIMStatus != "ready" {
+		return e.cfunCycle(ctx, input)
+	}
+	if input.Snapshot.Mode == config.ModeQMI {
+		return ActionQMIDial, e.dialQMI(ctx, input.Snapshot)
+	}
+	if input.Snapshot.ModemIP == "" {
+		return e.cfunFlightCycle(ctx, input)
+	}
+	if !input.Snapshot.Connected && (input.Snapshot.LocalIPAddress == "" || !input.Snapshot.DefaultRoute) {
+		return ActionRedial, e.dialECM(ctx, input.Snapshot.Interface)
+	}
+	return ActionNone, nil
+}
+
+func (e *Engine) dialECM(ctx context.Context, iface string) error {
+	if iface == "" {
+		return fmt.Errorf("ECM dial failed: network interface is empty")
+	}
+	if err := e.commandRunner(ctx, []string{"ip", "link", "set", "dev", iface, "up"}); err != nil {
+		return err
+	}
+	if _, err := e.lookPath("udhcpc"); err == nil {
+		return e.commandRunner(ctx, []string{"udhcpc", "-i", iface, "-q", "-n"})
+	}
+	if _, err := e.lookPath("dhclient"); err == nil {
+		return e.commandRunner(ctx, []string{"dhclient", "-1", iface})
+	}
+	return fmt.Errorf("ECM dial failed: no DHCP client found for %s", iface)
+}
+
+func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
+	if snapshot.QMIDevice == "" {
+		return fmt.Errorf("QMI dial failed: QMI device is empty")
+	}
+	if snapshot.Interface == "" {
+		return fmt.Errorf("QMI dial failed: network interface is empty")
+	}
+	if err := e.commandRunner(ctx, []string{"qmicli", "-p", "-d", snapshot.QMIDevice, "--wds-start-network=ip-type=4", "--client-no-release-cid"}); err != nil {
+		return err
+	}
+	output, err := e.commandOutput(ctx, []string{"qmicli", "-p", "-d", snapshot.QMIDevice, "--wds-get-current-settings"})
+	if err != nil {
+		return err
+	}
+	settings := parseQMISettings(output)
+	if settings.IPAddress == "" || settings.Gateway == "" {
+		return fmt.Errorf("QMI dial failed: incomplete QMI settings")
+	}
+	prefix := settings.PrefixLength
+	if prefix == "" {
+		prefix = "32"
+	}
+	if err := e.commandRunner(ctx, []string{"ip", "link", "set", "dev", snapshot.Interface, "up"}); err != nil {
+		return err
+	}
+	if err := e.commandRunner(ctx, []string{"ip", "addr", "flush", "dev", snapshot.Interface}); err != nil {
+		return err
+	}
+	if err := e.commandRunner(ctx, []string{"ip", "addr", "add", settings.IPAddress + "/" + prefix, "dev", snapshot.Interface}); err != nil {
+		return err
+	}
+	if err := e.commandRunner(ctx, []string{"ip", "route", "replace", "default", "via", settings.Gateway, "dev", snapshot.Interface}); err != nil {
+		return err
+	}
+	if settings.MTU != "" {
+		if err := e.commandRunner(ctx, []string{"ip", "link", "set", "dev", snapshot.Interface, "mtu", settings.MTU}); err != nil {
+			return err
+		}
+	}
+	return e.writeRuntimeDNS(settings)
+}
+
+func (e *Engine) cfunCycle(ctx context.Context, input Input) (string, error) {
+	if input.Snapshot.ATDevice == "" {
+		return ActionFaultLog, e.writeFault(input, "CFUN cycle requested but AT port was not found")
+	}
+	if _, err := e.atProber.Command(ctx, input.Snapshot.ATDevice, "AT+CFUN=0"); err != nil {
+		return ActionCFUNCycle, err
+	}
+	e.sleep(5 * time.Second)
+	_, err := e.atProber.Command(ctx, input.Snapshot.ATDevice, "AT+CFUN=1")
+	return ActionCFUNCycle, err
+}
+
+func (e *Engine) cfunFlightCycle(ctx context.Context, input Input) (string, error) {
+	if input.Snapshot.ATDevice == "" {
+		return ActionFaultLog, e.writeFault(input, "CFUN flight cycle requested but AT port was not found")
+	}
+	if _, err := e.atProber.Command(ctx, input.Snapshot.ATDevice, "AT+CFUN=4"); err != nil {
+		return ActionCFUNFlight, err
+	}
+	e.sleep(5 * time.Second)
+	_, err := e.atProber.Command(ctx, input.Snapshot.ATDevice, "AT+CFUN=1")
+	return ActionCFUNFlight, err
+}
+
+func (e *Engine) cfunReset(ctx context.Context, input Input) (string, error) {
+	return e.sendAT(ctx, input, ActionCFUNReset, "AT+CFUN=1,1")
+}
+
+func (e *Engine) sendAT(ctx context.Context, input Input, action string, command string) (string, error) {
+	if input.Snapshot.ATDevice == "" {
+		if err := e.writeFault(input, command+" requested but AT port was not found"); err != nil {
+			return ActionFaultLog, err
+		}
+		return ActionFaultLog, nil
+	}
+	_, err := e.atProber.Command(ctx, input.Snapshot.ATDevice, command)
+	return action, err
+}
+
+func (e *Engine) writeFault(input Input, reason string) error {
+	if e.cfg.FaultLogPath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(e.cfg.FaultLogPath), 0o755); err != nil {
+		return err
+	}
+	line := fmt.Sprintf("%s state=%s mode=%s failure_count=%d reason=%q last_error=%q\n",
+		time.Now().UTC().Format(time.RFC3339),
+		input.State,
+		input.Snapshot.Mode,
+		input.FailureCount,
+		reason,
+		input.Snapshot.LastError,
+	)
+	file, err := os.OpenFile(e.cfg.FaultLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = file.WriteString(line)
+	return err
+}
+
+func (e *Engine) writeRuntimeDNS(settings qmiSettings) error {
+	var servers []string
+	if settings.PrimaryDNS != "" {
+		servers = append(servers, settings.PrimaryDNS)
+	}
+	if settings.SecondaryDNS != "" {
+		servers = append(servers, settings.SecondaryDNS)
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	path := e.dnsPath
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	var builder strings.Builder
+	for _, server := range servers {
+		builder.WriteString("nameserver ")
+		builder.WriteString(server)
+		builder.WriteByte('\n')
+	}
+	return os.WriteFile(path, []byte(builder.String()), 0o644)
+}
+
+func parseQMISettings(output string) qmiSettings {
+	return qmiSettings{
+		IPAddress:    firstQMIValue(output, `(?i)IPv4 address:\s*'?([0-9.]+)'?`),
+		PrefixLength: firstQMIValue(output, `(?i)IPv4 subnet mask:\s*'?([0-9.]+)'?`),
+		Gateway:      firstQMIValue(output, `(?i)IPv4 gateway address:\s*'?([0-9.]+)'?`),
+		PrimaryDNS:   firstQMIValue(output, `(?i)IPv4 primary DNS:\s*'?([0-9.]+)'?`),
+		SecondaryDNS: firstQMIValue(output, `(?i)IPv4 secondary DNS:\s*'?([0-9.]+)'?`),
+		MTU:          firstQMIValue(output, `(?i)MTU:\s*'?([0-9]+)'?`),
+	}
+}
+
+func firstQMIValue(output string, pattern string) string {
+	re := regexp.MustCompile(pattern)
+	match := re.FindStringSubmatch(output)
+	if len(match) < 2 {
+		return ""
+	}
+	if strings.Count(match[1], ".") == 3 && strings.Contains(pattern, "subnet mask") {
+		return maskToPrefix(match[1])
+	}
+	return match[1]
+}
+
+func maskToPrefix(mask string) string {
+	parts := strings.Split(mask, ".")
+	if len(parts) != 4 {
+		return ""
+	}
+	prefix := 0
+	for _, part := range parts {
+		switch part {
+		case "255":
+			prefix += 8
+		case "254":
+			prefix += 7
+		case "252":
+			prefix += 6
+		case "248":
+			prefix += 5
+		case "240":
+			prefix += 4
+		case "224":
+			prefix += 3
+		case "192":
+			prefix += 2
+		case "128":
+			prefix++
+		case "0":
+		default:
+			return ""
+		}
+	}
+	return fmt.Sprint(prefix)
+}
+
+func runCommand(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s failed: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func runCommandOutput(ctx context.Context, args []string) (string, error) {
+	if len(args) == 0 {
+		return "", nil
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("%s failed: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return string(output), nil
+}
