@@ -175,6 +175,112 @@ func TestRecoverQMIDialStopsWhenQMINetworkStartFails(t *testing.T) {
 	}
 }
 
+func TestRecoverQMIDialReusesExistingQMINetworkSession(t *testing.T) {
+	cfg := config.Default()
+	dnsPath := filepath.Join(t.TempDir(), "resolv.conf")
+	var commands []string
+	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	engine.dnsPath = dnsPath
+	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
+	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == engine.qmiProfilePath {
+			return os.WriteFile(path, data, perm)
+		}
+		return nil
+	}
+	engine.commandRunner = func(ctx context.Context, args []string) error {
+		commands = append(commands, fmt.Sprint(args))
+		if args[0] == "qmi-network" {
+			return fmt.Errorf("exit status 3: cannot re-start network, PDH already exists")
+		}
+		return nil
+	}
+	engine.commandOutput = func(ctx context.Context, args []string) (string, error) {
+		commands = append(commands, fmt.Sprint(args))
+		return "IPv4 address: '10.10.1.20'\nIPv4 subnet mask: '255.255.255.252'\nIPv4 gateway address: '10.10.1.21'\n", nil
+	}
+
+	action, err := engine.Recover(context.Background(), Input{
+		State: "Recovering", FailureCount: 1,
+		Snapshot: modem.Snapshot{Mode: config.ModeQMI, QMIDevice: "/dev/cdc-wdm0", Interface: "wwan0", SIMStatus: "ready", FaultType: modem.FaultTypeQMIDial},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action != ActionQMIDial || len(commands) < 2 {
+		t.Fatalf("action = %q, commands = %#v", action, commands)
+	}
+}
+
+func TestRecoverQMIDialCleansStaleQMINetworkSession(t *testing.T) {
+	cfg := config.Default()
+	var commands []string
+	startCalls := 0
+	settingsCalls := 0
+	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	engine.dnsPath = filepath.Join(t.TempDir(), "resolv.conf")
+	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
+	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == engine.qmiProfilePath {
+			return os.WriteFile(path, data, perm)
+		}
+		return nil
+	}
+	engine.commandRunner = func(ctx context.Context, args []string) error {
+		commands = append(commands, fmt.Sprint(args))
+		if args[0] == "qmi-network" && args[len(args)-1] == "start" {
+			startCalls++
+			if startCalls == 1 {
+				return fmt.Errorf("exit status 3: cannot re-start network, PDH already exists")
+			}
+		}
+		return nil
+	}
+	engine.commandOutput = func(ctx context.Context, args []string) (string, error) {
+		commands = append(commands, fmt.Sprint(args))
+		settingsCalls++
+		if settingsCalls == 1 {
+			return "", fmt.Errorf("QMI protocol error (15): 'OutOfCall'")
+		}
+		return "IPv4 address: '10.10.1.20'\nIPv4 subnet mask: '255.255.255.252'\nIPv4 gateway address: '10.10.1.21'\n", nil
+	}
+
+	_, err := engine.Recover(context.Background(), Input{
+		State: "Recovering", FailureCount: 1,
+		Snapshot: modem.Snapshot{Mode: config.ModeQMI, QMIDevice: "/dev/cdc-wdm0", Interface: "wwan0", SIMStatus: "ready", FaultType: modem.FaultTypeQMIDial},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if startCalls != 2 || settingsCalls != 2 {
+		t.Fatalf("start calls = %d, settings calls = %d, commands = %#v", startCalls, settingsCalls, commands)
+	}
+	stopCommand := "[qmi-network --profile=" + engine.qmiProfilePath + " /dev/cdc-wdm0 stop]"
+	if !containsString(commands, stopCommand) {
+		t.Fatalf("commands = %#v, want stale session cleanup %q", commands, stopCommand)
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestQMINetworkCID(t *testing.T) {
+	statePath := "/tmp/qmi-network-state-cdc-wdm-test"
+	if err := os.WriteFile(statePath, []byte("CID=\"10\"\nPDH=\"123\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(statePath)
+	if got := qmiNetworkCID("/dev/cdc-wdm-test"); got != "10" {
+		t.Fatalf("qmiNetworkCID() = %q, want 10", got)
+	}
+}
+
 func TestRecoverUsesECMDialWhenLocalIPMissing(t *testing.T) {
 	cfg := config.Default()
 	cfg.CFUNResetAfter = 3

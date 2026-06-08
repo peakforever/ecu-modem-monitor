@@ -147,10 +147,27 @@ func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
 	if err := e.writeQMINetworkProfile(); err != nil {
 		return err
 	}
-	if err := e.commandRunner(ctx, []string{"qmi-network", "--profile=" + e.qmiProfilePath, snapshot.QMIDevice, "start"}); err != nil {
-		return err
+	networkStartArgs := []string{"qmi-network", "--profile=" + e.qmiProfilePath, snapshot.QMIDevice, "start"}
+	alreadyStarted := false
+	if err := e.commandRunner(ctx, networkStartArgs); err != nil {
+		if !isQMINetworkAlreadyStarted(err) {
+			return err
+		}
+		alreadyStarted = true
+		e.logger.Info("QMI network session already exists, reusing it", "qmi_device", snapshot.QMIDevice)
 	}
-	output, err := e.commandOutput(ctx, []string{"qmicli", "-p", "-d", snapshot.QMIDevice, "--wds-get-current-settings"})
+	output, err := e.qmiCurrentSettings(ctx, snapshot.QMIDevice)
+	if alreadyStarted && isQMIOutOfCall(err) {
+		e.logger.Info("QMI network state is stale, cleaning it before redial", "qmi_device", snapshot.QMIDevice)
+		stopArgs := []string{"qmi-network", "--profile=" + e.qmiProfilePath, snapshot.QMIDevice, "stop"}
+		if stopErr := e.commandRunner(ctx, stopArgs); stopErr != nil {
+			e.logger.Info("QMI stale session cleanup returned an error, retrying start", "qmi_device", snapshot.QMIDevice, "error", stopErr)
+		}
+		if startErr := e.commandRunner(ctx, networkStartArgs); startErr != nil {
+			return startErr
+		}
+		output, err = e.qmiCurrentSettings(ctx, snapshot.QMIDevice)
+	}
 	if err != nil {
 		return err
 	}
@@ -180,6 +197,37 @@ func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
 		}
 	}
 	return e.writeRuntimeDNS(settings)
+}
+
+func isQMINetworkAlreadyStarted(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "cannot re-start network, PDH already exists")
+}
+
+func isQMIOutOfCall(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "OutOfCall")
+}
+
+func (e *Engine) qmiCurrentSettings(ctx context.Context, qmiDevice string) (string, error) {
+	settingsArgs := []string{"qmicli", "-p", "-d", qmiDevice, "--wds-get-current-settings"}
+	if cid := qmiNetworkCID(qmiDevice); cid != "" {
+		settingsArgs = append(settingsArgs, "--client-cid="+cid, "--client-no-release-cid")
+	}
+	return e.commandOutput(ctx, settingsArgs)
+}
+
+func qmiNetworkCID(qmiDevice string) string {
+	statePath := filepath.Join("/tmp", "qmi-network-state-"+filepath.Base(qmiDevice))
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && key == "CID" {
+			return strings.Trim(strings.TrimSpace(value), "\"'")
+		}
+	}
+	return ""
 }
 
 func (e *Engine) writeQMINetworkProfile() error {

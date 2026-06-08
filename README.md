@@ -155,6 +155,20 @@ The install target places the binary at `/usr/bin/modem-monitor`, installs the
 systemd unit as `modem-monitor.service`, and installs the example config under
 `/etc/ecu/`.
 
+## Deploy
+
+Cross-compile for ARMv7, upload the binary and systemd unit, then enable and
+restart the service on the target device:
+
+```sh
+make deploy DEPLOY_HOST=192.168.1.234 DEPLOY_USER=ecu
+```
+
+Optional parameters include `DEPLOY_PORT`, `INSTALL_DIR`, `SYSTEMD_DIR`, and
+`REMOTE_TMP_DIR`. Deployment does not overwrite `/etc/ecu/mobile-wan.json`.
+The target device must already provide `qmicli`, `qmi-network`, and a DHCP
+client used by ECM mode.
+
 QMI and ECM dialing are implemented by the Go service. QMI uses `qmi-network`
 to manage the WDS session lifecycle and `qmicli` to read current settings; it
 does not require `/usr/bin/qmi-dial.sh`. ECM brings the detected

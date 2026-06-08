@@ -678,13 +678,32 @@ func qmiCurrentSettings(ctx context.Context, qmiDevice string) (bool, error) {
 	if qmiDevice == "" {
 		return false, nil
 	}
-	output, err := exec.CommandContext(ctx, "qmicli", "-p", "-d", qmiDevice, "--wds-get-current-settings").CombinedOutput()
+	args := []string{"-p", "-d", qmiDevice, "--wds-get-current-settings"}
+	if cid := qmiNetworkStateCID(qmiDevice); cid != "" {
+		args = append(args, "--client-cid="+cid, "--client-no-release-cid")
+	}
+	output, err := exec.CommandContext(ctx, "qmicli", args...).CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("QMI current settings failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	text := string(output)
 	return firstQMISetting(text, `(?i)IPv4 address:\s*'?([0-9.]+)'?`) != "" &&
 		firstQMISetting(text, `(?i)IPv4 gateway address:\s*'?([0-9.]+)'?`) != "", nil
+}
+
+func qmiNetworkStateCID(qmiDevice string) string {
+	statePath := filepath.Join("/tmp", "qmi-network-state-"+filepath.Base(qmiDevice))
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && key == "CID" {
+			return strings.Trim(strings.TrimSpace(value), "\"'")
+		}
+	}
+	return ""
 }
 
 func firstQMISetting(output string, pattern string) string {

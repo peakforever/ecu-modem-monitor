@@ -17,7 +17,7 @@ const detectTimeout = 30 * time.Second
 type Service struct {
 	cfg          config.Config
 	detector     modem.Detector
-	recoverer    *recovery.Engine
+	recoverer    Recoverer
 	writer       *status.Writer
 	stateMachine *StateMachine
 	logger       *slog.Logger
@@ -27,7 +27,11 @@ type Service struct {
 	cfunResets   int
 }
 
-func NewService(cfg config.Config, detector modem.Detector, recoverer *recovery.Engine, writer *status.Writer, stateMachine *StateMachine, logger *slog.Logger) *Service {
+type Recoverer interface {
+	Recover(context.Context, recovery.Input) (string, error)
+}
+
+func NewService(cfg config.Config, detector modem.Detector, recoverer Recoverer, writer *status.Writer, stateMachine *StateMachine, logger *slog.Logger) *Service {
 	return &Service{
 		cfg:          cfg,
 		detector:     detector,
@@ -112,6 +116,18 @@ func (s *Service) RunOnce(ctx context.Context) error {
 		if err != nil {
 			s.logger.Error("recovery failed", "state", state, "action", action, "error", err)
 			snapshot.LastError = err.Error()
+		} else if action == recovery.ActionQMIDial || action == recovery.ActionRedial {
+			verified, verifyErr := s.detectAfterRecovery(ctx)
+			if verifyErr != nil {
+				s.logger.Error("post-recovery detection failed", "action", action, "error", verifyErr)
+			} else {
+				snapshot = verified
+				if snapshot.Enabled && snapshot.Connected {
+					s.failureCount = 0
+					s.cfunResets = 0
+				}
+				state = s.stateMachine.Next(snapshot, s.failureCount, s.cfg.CFUNResetAfter)
+			}
 		}
 		if action == recovery.ActionCFUNReset {
 			s.failureCount = 0
@@ -136,6 +152,13 @@ func (s *Service) RunOnce(ctx context.Context) error {
 
 	s.logger.Info("modem status updated", "state", state, "mode", snapshot.Mode, "interface", snapshot.Interface, "connected", snapshot.Connected, "failure_count", s.failureCount, "cfun_reset_count", s.cfunResets, "action", action)
 	return nil
+}
+
+func (s *Service) detectAfterRecovery(ctx context.Context) (modem.Snapshot, error) {
+	s.logger.Info("verifying network after recovery")
+	detectCtx, cancel := context.WithTimeout(ctx, detectTimeout)
+	defer cancel()
+	return s.detector.Detect(detectCtx)
 }
 
 func (s *Service) storeDetectedATDevice(snapshot modem.Snapshot) {

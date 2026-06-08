@@ -19,6 +19,15 @@ type staticDetector struct {
 	snapshot modem.Snapshot
 }
 
+type staticRecoverer struct {
+	action string
+	err    error
+}
+
+func (r staticRecoverer) Recover(ctx context.Context, input recovery.Input) (string, error) {
+	return r.action, r.err
+}
+
 func (d staticDetector) Detect(ctx context.Context) (modem.Snapshot, error) {
 	return d.snapshot, nil
 }
@@ -263,5 +272,50 @@ func TestServiceNextPollIntervalBacksOffWithFailureCount(t *testing.T) {
 		if got := service.nextPollInterval(); got != tt.want {
 			t.Fatalf("nextPollInterval() with failureCount=%d = %s, want %s", tt.failureCount, got, tt.want)
 		}
+	}
+}
+
+func TestServiceVerifiesSuccessfulQMIDialImmediately(t *testing.T) {
+	cfg := config.Default()
+	cfg.Enabled = true
+	detector := &sequenceDetector{snapshots: []modem.Snapshot{
+		{
+			Enabled: true, Mode: config.ModeQMI, ModemPresent: true, SIMPresent: true,
+			SIMStatus: "ready", Interface: "wwan0", FaultType: modem.FaultTypeQMIDial,
+		},
+		{
+			Enabled: true, Mode: config.ModeQMI, ModemPresent: true, SIMPresent: true,
+			SIMStatus: "ready", Interface: "wwan0", Connected: true, DialStatus: "connected",
+		},
+	}}
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	service := NewService(
+		cfg,
+		detector,
+		staticRecoverer{action: recovery.ActionQMIDial},
+		status.NewWriter(statusPath),
+		NewStateMachine(),
+		slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	)
+
+	if err := service.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record status.Record
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.State != string(StateConnected) || !record.Snapshot.Connected {
+		t.Fatalf("record = %+v, want connected after immediate verification", record)
+	}
+	if record.FailureCount != 0 {
+		t.Fatalf("FailureCount = %d, want 0", record.FailureCount)
+	}
+	if detector.index != 2 {
+		t.Fatalf("Detect calls = %d, want 2", detector.index)
 	}
 }
