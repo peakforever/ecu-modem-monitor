@@ -1,71 +1,92 @@
-BINARY := modem-monitor
-CMD := ./cmd/ecu-modem-monitor
-BUILD_DIR := build
-HOST_BINARY := $(BUILD_DIR)/$(BINARY)
-ARM_BINARY := $(BUILD_DIR)/$(BINARY)-linux-armv7
-INSTALL_DIR ?= /usr/bin
-SYSTEMD_DIR ?= /etc/systemd/system
-CONFIG_DIR ?= /etc/ecu
-GOCACHE ?= $(CURDIR)/.gocache
+# Makefile for cross-compiling to i.MX6UL (ARM Cortex-A7 / ARMv7)
 
-GO ?= go
-GOFLAGS ?=
+export GOTOOLCHAIN := local
+
+GOOS := linux
+GOARCH := arm
+GOARM := 7
+CGO_ENABLED := 0
+
+BINARY_NAME := modem-monitor
+CMD := ./cmd/ecu-modem-monitor
+OUTPUT_DIR := bin
+DEPLOY_FILE := $(OUTPUT_DIR)/$(BINARY_NAME)
+GOCACHE ?= $(CURDIR)/.gocache
 
 DEPLOY_HOST ?= 192.168.1.234
 DEPLOY_USER ?= ecu
-DEPLOY_PORT ?= 22
-DEPLOY_SSH := ssh -p $(DEPLOY_PORT) $(DEPLOY_USER)@$(DEPLOY_HOST)
-DEPLOY_SCP := scp -P $(DEPLOY_PORT)
-REMOTE_TMP_DIR ?= /tmp/ecu-modem-monitor-deploy
-SERVICE := modem-monitor.service
+DEPLOY_PATH ?= /tmp
+REMOTE_DEST ?= /usr/bin
+SYSTEMD_DIR ?= /etc/systemd/system
+SERVICE_NAME := modem-monitor.service
+SERVICE_FILE := deployments/systemd/$(SERVICE_NAME)
 
-.PHONY: build build-arm test fmt vet clean install deploy deploy-check package-check
+.PHONY: all build test fmt vet clean install deploy commit help
+
+all: build
 
 build:
-	GOCACHE=$(GOCACHE) $(GO) build $(GOFLAGS) -o $(HOST_BINARY) $(CMD)
-
-build-arm:
-	GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 GOCACHE=$(GOCACHE) $(GO) build $(GOFLAGS) -o $(ARM_BINARY) $(CMD)
+	@echo ">>> Running go mod tidy..."
+	@GOCACHE=$(GOCACHE) go mod tidy
+	@echo ">>> Cross-compiling for i.MX6UL ARMv7..."
+	@mkdir -p $(OUTPUT_DIR)
+	GOOS=$(GOOS) GOARCH=$(GOARCH) GOARM=$(GOARM) CGO_ENABLED=$(CGO_ENABLED) \
+		GOTOOLCHAIN=local GOCACHE=$(GOCACHE) go build \
+		-trimpath -ldflags="-s -w" \
+		-o $(DEPLOY_FILE) $(CMD)
+	@echo ">>> Build complete: $(DEPLOY_FILE)"
+	@ls -lh $(DEPLOY_FILE)
+	@file $(DEPLOY_FILE)
 
 test:
-	GOCACHE=$(GOCACHE) $(GO) test $(GOFLAGS) ./...
+	GOCACHE=$(GOCACHE) go test ./...
 
 fmt:
-	GOCACHE=$(GOCACHE) $(GO) fmt ./...
+	GOCACHE=$(GOCACHE) go fmt ./...
 
 vet:
-	GOCACHE=$(GOCACHE) $(GO) vet $(GOFLAGS) ./...
+	GOCACHE=$(GOCACHE) go vet ./...
 
 clean:
-	rm -rf $(BUILD_DIR) .gocache
+	@echo ">>> Cleaning build files..."
+	@rm -rf $(OUTPUT_DIR) .gocache
+	@echo ">>> Clean complete"
 
-install: build package-check
-	install -d $(DESTDIR)$(INSTALL_DIR)
-	install -m 0755 $(HOST_BINARY) $(DESTDIR)$(INSTALL_DIR)/$(BINARY)
+install: build
+	install -d $(DESTDIR)$(REMOTE_DEST)
+	install -m 0755 $(DEPLOY_FILE) $(DESTDIR)$(REMOTE_DEST)/$(BINARY_NAME)
 	install -d $(DESTDIR)$(SYSTEMD_DIR)
-	install -m 0644 deployments/systemd/modem-monitor.service $(DESTDIR)$(SYSTEMD_DIR)/modem-monitor.service
-	install -d $(DESTDIR)$(CONFIG_DIR)
-	install -m 0644 configs/mobile-wan.example.json $(DESTDIR)$(CONFIG_DIR)/mobile-wan.example.json
+	install -m 0644 $(SERVICE_FILE) $(DESTDIR)$(SYSTEMD_DIR)/$(SERVICE_NAME)
 
-deploy: build-arm deploy-check
-	$(DEPLOY_SSH) "mkdir -p $(REMOTE_TMP_DIR)"
-	$(DEPLOY_SCP) $(ARM_BINARY) $(DEPLOY_USER)@$(DEPLOY_HOST):$(REMOTE_TMP_DIR)/$(BINARY)
-	$(DEPLOY_SCP) deployments/systemd/$(SERVICE) $(DEPLOY_USER)@$(DEPLOY_HOST):$(REMOTE_TMP_DIR)/$(SERVICE)
-	$(DEPLOY_SSH) "sudo install -m 0755 $(REMOTE_TMP_DIR)/$(BINARY) $(INSTALL_DIR)/$(BINARY) && \
-		sudo install -m 0644 $(REMOTE_TMP_DIR)/$(SERVICE) $(SYSTEMD_DIR)/$(SERVICE) && \
+deploy: build
+	@echo ">>> Deploying to $(DEPLOY_USER)@$(DEPLOY_HOST)..."
+	@if [ ! -f $(DEPLOY_FILE) ]; then \
+		echo "Error: $(DEPLOY_FILE) not found"; \
+		exit 1; \
+	fi
+	scp -O $(DEPLOY_FILE) $(SERVICE_FILE) $(DEPLOY_USER)@$(DEPLOY_HOST):$(DEPLOY_PATH)/
+	ssh -t $(DEPLOY_USER)@$(DEPLOY_HOST) " \
+		sudo systemctl stop $(SERVICE_NAME); \
+		sudo install -m 0755 $(DEPLOY_PATH)/$(BINARY_NAME) $(REMOTE_DEST)/$(BINARY_NAME) && \
+		sudo install -m 0644 $(DEPLOY_PATH)/$(SERVICE_NAME) $(SYSTEMD_DIR)/$(SERVICE_NAME) && \
 		sudo systemctl daemon-reload && \
-		sudo systemctl enable $(SERVICE) && \
-		sudo systemctl restart $(SERVICE) && \
-		rm -rf $(REMOTE_TMP_DIR) && \
-		sudo systemctl --no-pager --full status $(SERVICE)"
+		sudo systemctl enable $(SERVICE_NAME) && \
+		sudo systemctl start $(SERVICE_NAME) && \
+		rm -f $(DEPLOY_PATH)/$(BINARY_NAME) $(DEPLOY_PATH)/$(SERVICE_NAME) && \
+		echo 'Deploy complete' \
+	"
 
-deploy-check: package-check
-	@test -n "$(DEPLOY_HOST)" || (echo "DEPLOY_HOST is required"; exit 1)
-	@command -v ssh >/dev/null
-	@command -v scp >/dev/null
+commit: build
+	@git add .
+	@read -p "Commit message: " msg; \
+	git commit -m "$$msg"; \
+	git push origin master
+	@echo ">>> Source and prebuilt binary pushed to GitHub"
 
-package-check:
-	test -f go.mod
-	test -f cmd/ecu-modem-monitor/main.go
-	test -f configs/mobile-wan.example.json
-	test -f deployments/systemd/modem-monitor.service
+help:
+	@echo "Available targets:"
+	@echo "  make build   - Build optimized i.MX6UL ARMv7 binary in bin/"
+	@echo "  make test    - Run Go tests"
+	@echo "  make deploy  - Build and deploy binary and systemd service"
+	@echo "  make commit  - Build, commit all changes, and push origin/master"
+	@echo "  make clean   - Remove bin/ and Go build cache"

@@ -142,8 +142,10 @@ make fmt
 make vet
 ```
 
-`make build-arm` targets the MYiR i.MX6ULL ARM CPU with `GOOS=linux GOARCH=arm GOARM=7`.
-Build artifacts are written to `build/`.
+`make build` targets the i.MX6UL ARM Cortex-A7 CPU with
+`GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0`. The optimized prebuilt artifact
+is written to `bin/modem-monitor` so the Yocto Zeus recipe can install it
+directly from the Git repository.
 
 ## Install
 
