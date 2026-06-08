@@ -12,7 +12,7 @@ import (
 	"ecu-modem-monitor/internal/status"
 )
 
-const detectTimeout = 15 * time.Second
+const detectTimeout = 30 * time.Second
 
 type Service struct {
 	cfg          config.Config
@@ -22,6 +22,7 @@ type Service struct {
 	stateMachine *StateMachine
 	logger       *slog.Logger
 	readOnly     bool
+	configPath   string
 	failureCount int
 	cfunResets   int
 }
@@ -39,6 +40,10 @@ func NewService(cfg config.Config, detector modem.Detector, recoverer *recovery.
 
 func (s *Service) SetReadOnly(readOnly bool) {
 	s.readOnly = readOnly
+}
+
+func (s *Service) SetConfigPath(path string) {
+	s.configPath = path
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -115,6 +120,8 @@ func (s *Service) RunOnce(ctx context.Context) error {
 		}
 	}
 
+	s.storeDetectedATDevice(snapshot)
+
 	record := status.Record{
 		State:          string(state),
 		Snapshot:       snapshot,
@@ -129,4 +136,16 @@ func (s *Service) RunOnce(ctx context.Context) error {
 
 	s.logger.Info("modem status updated", "state", state, "mode", snapshot.Mode, "interface", snapshot.Interface, "connected", snapshot.Connected, "failure_count", s.failureCount, "cfun_reset_count", s.cfunResets, "action", action)
 	return nil
+}
+
+func (s *Service) storeDetectedATDevice(snapshot modem.Snapshot) {
+	if s.configPath == "" || snapshot.ATDevice == "" || snapshot.ATDevice == s.cfg.ATDevice {
+		return
+	}
+	if err := config.StoreATDevice(s.configPath, snapshot.ATDevice); err != nil {
+		s.logger.Error("store detected AT device failed", "path", s.configPath, "at_device", snapshot.ATDevice, "error", err)
+		return
+	}
+	s.cfg.ATDevice = snapshot.ATDevice
+	s.logger.Info("stored detected AT device", "path", s.configPath, "at_device", snapshot.ATDevice)
 }

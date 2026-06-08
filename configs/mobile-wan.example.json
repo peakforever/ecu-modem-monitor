@@ -1,3 +1,4 @@
 {
-  "enable": true
+  "enable": true,
+  "at_device": "/dev/ttyUSB2"
 }

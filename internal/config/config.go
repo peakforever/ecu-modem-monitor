@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -26,6 +27,11 @@ type Config struct {
 	CFUNResetAfter      int           `json:"cfun_reset_after"`
 }
 
+type FileConfig struct {
+	Enabled  bool   `json:"enable"`
+	ATDevice string `json:"at_device,omitempty"`
+}
+
 func Load(path string) (Config, error) {
 	cfg := Default()
 
@@ -37,15 +43,14 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 
-	var fileCfg struct {
-		Enabled bool `json:"enable"`
-	}
+	var fileCfg FileConfig
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&fileCfg); err != nil {
 		return Config{}, err
 	}
 	cfg.Enabled = fileCfg.Enabled
+	cfg.ATDevice = fileCfg.ATDevice
 	normalize(&cfg)
 
 	if err := Validate(cfg); err != nil {
@@ -54,11 +59,57 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+func StoreATDevice(path string, atDevice string) error {
+	fileCfg := FileConfig{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&fileCfg); err != nil {
+			return err
+		}
+	}
+
+	fileCfg.ATDevice = atDevice
+	data, err = json.MarshalIndent(fileCfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".mobile-wan-*.json")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
 func Default() Config {
 	cfg := Config{
 		Enabled:             false,
 		Mode:                ModeQMI,
-		ATDevice:            "/dev/ttyUSB2",
 		QMIDevice:           "/dev/cdc-wdm0",
 		NetworkInterface:    "wwan0",
 		PollIntervalSeconds: 20,
@@ -85,9 +136,6 @@ func Validate(cfg Config) error {
 func normalize(cfg *Config) {
 	if cfg.Mode == "" {
 		cfg.Mode = ModeQMI
-	}
-	if cfg.ATDevice == "" {
-		cfg.ATDevice = "/dev/ttyUSB2"
 	}
 	if cfg.QMIDevice == "" {
 		cfg.QMIDevice = "/dev/cdc-wdm0"

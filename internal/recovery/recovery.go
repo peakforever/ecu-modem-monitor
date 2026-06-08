@@ -32,14 +32,16 @@ type Input struct {
 }
 
 type Engine struct {
-	cfg           config.Config
-	logger        *slog.Logger
-	atProber      modem.ATProber
-	commandRunner func(context.Context, []string) error
-	commandOutput func(context.Context, []string) (string, error)
-	lookPath      func(string) (string, error)
-	sleep         func(time.Duration)
-	dnsPath       string
+	cfg            config.Config
+	logger         *slog.Logger
+	atProber       modem.ATProber
+	commandRunner  func(context.Context, []string) error
+	commandOutput  func(context.Context, []string) (string, error)
+	lookPath       func(string) (string, error)
+	writeFile      func(string, []byte, os.FileMode) error
+	sleep          func(time.Duration)
+	dnsPath        string
+	qmiProfilePath string
 }
 
 type qmiSettings struct {
@@ -53,14 +55,16 @@ type qmiSettings struct {
 
 func NewEngine(cfg config.Config, logger *slog.Logger) *Engine {
 	return &Engine{
-		cfg:           cfg,
-		logger:        logger,
-		atProber:      modem.SerialATProber{},
-		commandRunner: runCommand,
-		commandOutput: runCommandOutput,
-		lookPath:      exec.LookPath,
-		sleep:         time.Sleep,
-		dnsPath:       "/run/ecu/modem-monitor/resolv.conf",
+		cfg:            cfg,
+		logger:         logger,
+		atProber:       modem.SerialATProber{},
+		commandRunner:  runCommand,
+		commandOutput:  runCommandOutput,
+		lookPath:       exec.LookPath,
+		writeFile:      os.WriteFile,
+		sleep:          time.Sleep,
+		dnsPath:        "/run/ecu/modem-monitor/resolv.conf",
+		qmiProfilePath: "/run/ecu/modem-monitor/qmi-network.conf",
 	}
 }
 
@@ -136,7 +140,14 @@ func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
 	if snapshot.Interface == "" {
 		return fmt.Errorf("QMI dial failed: network interface is empty")
 	}
-	if err := e.commandRunner(ctx, []string{"qmicli", "-p", "-d", snapshot.QMIDevice, "--wds-start-network=ip-type=4", "--client-no-release-cid"}); err != nil {
+	rawIPPath := filepath.Join("/sys/class/net", snapshot.Interface, "qmi/raw_ip")
+	if err := e.writeFile(rawIPPath, []byte("Y\n"), 0o644); err != nil {
+		return fmt.Errorf("QMI dial failed: enable raw IP on %s: %w", snapshot.Interface, err)
+	}
+	if err := e.writeQMINetworkProfile(); err != nil {
+		return err
+	}
+	if err := e.commandRunner(ctx, []string{"qmi-network", "--profile=" + e.qmiProfilePath, snapshot.QMIDevice, "start"}); err != nil {
 		return err
 	}
 	output, err := e.commandOutput(ctx, []string{"qmicli", "-p", "-d", snapshot.QMIDevice, "--wds-get-current-settings"})
@@ -169,6 +180,16 @@ func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
 		}
 	}
 	return e.writeRuntimeDNS(settings)
+}
+
+func (e *Engine) writeQMINetworkProfile() error {
+	if err := os.MkdirAll(filepath.Dir(e.qmiProfilePath), 0o755); err != nil {
+		return fmt.Errorf("QMI dial failed: create qmi-network profile directory: %w", err)
+	}
+	if err := e.writeFile(e.qmiProfilePath, []byte("IP_TYPE=4\nPROXY=yes\n"), 0o600); err != nil {
+		return fmt.Errorf("QMI dial failed: write qmi-network profile: %w", err)
+	}
+	return nil
 }
 
 func (e *Engine) cfunCycle(ctx context.Context, input Input) (string, error) {

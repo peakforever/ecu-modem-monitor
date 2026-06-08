@@ -25,6 +25,10 @@ const (
 var version = "dev"
 
 func main() {
+	if os.Getenv("ECU_MODEM_MONITOR_AT_PROBE_CHILD") == "1" {
+		os.Exit(modem.RunATProbeChild(context.Background()))
+	}
+
 	configPath := flag.String("config", defaultConfigPath, "path to modem monitor configuration")
 	statusPath := flag.String("status", defaultStatusPath, "path to modem status output")
 	once := flag.Bool("once", false, "run one monitor iteration and exit")
@@ -55,6 +59,7 @@ func main() {
 	stateMachine := monitor.NewStateMachine()
 	service := monitor.NewService(cfg, detector, recoverer, writer, stateMachine, logger)
 	service.SetReadOnly(*readOnly)
+	service.SetConfigPath(*configPath)
 
 	if *once {
 		if err := service.RunOnce(ctx); err != nil {

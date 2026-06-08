@@ -59,6 +59,17 @@ func TestRecoverQMIDialConfiguresInterface(t *testing.T) {
 	var commands []string
 	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	engine.dnsPath = dnsPath
+	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
+	var rawIPPath string
+	var rawIPValue string
+	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == engine.qmiProfilePath {
+			return os.WriteFile(path, data, perm)
+		}
+		rawIPPath = path
+		rawIPValue = string(data)
+		return nil
+	}
 	engine.commandRunner = func(ctx context.Context, args []string) error {
 		commands = append(commands, fmt.Sprint(args))
 		return nil
@@ -92,8 +103,11 @@ MTU: '1500'
 	if action != ActionQMIDial {
 		t.Fatalf("action = %q, want %q", action, ActionQMIDial)
 	}
+	if rawIPPath != "/sys/class/net/wwan0/qmi/raw_ip" || rawIPValue != "Y\n" {
+		t.Fatalf("raw IP write = %q %q, want wwan0 raw_ip enabled", rawIPPath, rawIPValue)
+	}
 	want := []string{
-		"[qmicli -p -d /dev/cdc-wdm0 --wds-start-network=ip-type=4 --client-no-release-cid]",
+		"[qmi-network --profile=" + engine.qmiProfilePath + " /dev/cdc-wdm0 start]",
 		"[qmicli -p -d /dev/cdc-wdm0 --wds-get-current-settings]",
 		"[ip link set dev wwan0 up]",
 		"[ip addr flush dev wwan0]",
@@ -110,6 +124,54 @@ MTU: '1500'
 	}
 	if string(dns) != "nameserver 8.8.8.8\nnameserver 8.8.4.4\n" {
 		t.Fatalf("dns = %q, want primary and secondary nameservers", string(dns))
+	}
+	profile, err := os.ReadFile(engine.qmiProfilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(profile) != "IP_TYPE=4\nPROXY=yes\n" {
+		t.Fatalf("qmi-network profile = %q", string(profile))
+	}
+}
+
+func TestRecoverQMIDialStopsWhenQMINetworkStartFails(t *testing.T) {
+	cfg := config.Default()
+	var commands []string
+	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
+	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == engine.qmiProfilePath {
+			return os.WriteFile(path, data, perm)
+		}
+		return nil
+	}
+	engine.commandRunner = func(ctx context.Context, args []string) error {
+		commands = append(commands, fmt.Sprint(args))
+		return fmt.Errorf("qmi-network start failed")
+	}
+
+	action, err := engine.Recover(context.Background(), Input{
+		State:        "Recovering",
+		FailureCount: 1,
+		Snapshot: modem.Snapshot{
+			Mode:      config.ModeQMI,
+			QMIDevice: "/dev/cdc-wdm0",
+			Interface: "wwan0",
+			SIMStatus: "ready",
+			FaultType: modem.FaultTypeQMIDial,
+		},
+	})
+	if err == nil {
+		t.Fatal("Recover() error = nil, want qmi-network start failure")
+	}
+	if action != ActionQMIDial {
+		t.Fatalf("action = %q, want %q", action, ActionQMIDial)
+	}
+	want := []string{
+		"[qmi-network --profile=" + engine.qmiProfilePath + " /dev/cdc-wdm0 start]",
+	}
+	if fmt.Sprint(commands) != fmt.Sprint(want) {
+		t.Fatalf("commands = %#v, want %#v", commands, want)
 	}
 }
 

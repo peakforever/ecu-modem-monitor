@@ -27,6 +27,43 @@ func TestLoadMobileWANEnabled(t *testing.T) {
 	}
 }
 
+func TestLoadATDevice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mobile-wan.json")
+	if err := os.WriteFile(path, []byte(`{"enable":true,"at_device":"/dev/ttyUSB2"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ATDevice != "/dev/ttyUSB2" {
+		t.Fatalf("ATDevice = %q, want /dev/ttyUSB2", cfg.ATDevice)
+	}
+}
+
+func TestStoreATDevice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mobile-wan.json")
+	if err := os.WriteFile(path, []byte(`{"enable":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := StoreATDevice(path, "/dev/ttyUSB2"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Enabled {
+		t.Fatal("Enabled = false, want true")
+	}
+	if cfg.ATDevice != "/dev/ttyUSB2" {
+		t.Fatalf("ATDevice = %q, want /dev/ttyUSB2", cfg.ATDevice)
+	}
+}
+
 func TestLoadRejectsUnknownFields(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mobile-wan.json")
 	if err := os.WriteFile(path, []byte(`{"enable":true,"mode":"qmi"}`), 0o644); err != nil {

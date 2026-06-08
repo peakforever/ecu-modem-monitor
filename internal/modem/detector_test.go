@@ -2,6 +2,8 @@ package modem
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,17 +16,45 @@ type fakeATProber struct {
 	probeOK   map[string]bool
 	responses map[string]string
 	commands  []string
+	probed    []string
 	probes    int
 }
 
 func (p *fakeATProber) Probe(ctx context.Context, device string) (bool, error) {
 	p.probes++
+	p.probed = append(p.probed, device)
 	return p.probeOK[device], nil
 }
 
 func (p *fakeATProber) Command(ctx context.Context, device string, command string) (string, error) {
 	p.commands = append(p.commands, device+" "+command)
 	return p.responses[device+" "+command], nil
+}
+
+type deadlineATProber struct {
+	okDevice string
+}
+
+func (p deadlineATProber) Probe(ctx context.Context, device string) (bool, error) {
+	if device == p.okDevice {
+		return true, nil
+	}
+	return false, context.DeadlineExceeded
+}
+
+func (p deadlineATProber) Command(ctx context.Context, device string, command string) (string, error) {
+	return "\r\nOK\r\n", nil
+}
+
+type blockingATProber struct{}
+
+func (p blockingATProber) Probe(ctx context.Context, device string) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+func (p blockingATProber) Command(ctx context.Context, device string, command string) (string, error) {
+	return "", ctx.Err()
 }
 
 type fakeTimeoutATProber struct {
@@ -35,6 +65,142 @@ type fakeTimeoutATProber struct {
 func (p *fakeTimeoutATProber) CommandTimeout(ctx context.Context, device string, command string, timeout time.Duration) (string, error) {
 	p.timeouts = append(p.timeouts, timeout)
 	return p.Command(ctx, device, command)
+}
+
+func TestLinuxDetectorContinuesAfterCandidateProbeTimeout(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	ttyUSB0 := filepath.Join(devDir, "ttyUSB0")
+	ttyUSB2 := filepath.Join(devDir, "ttyUSB2")
+	mustWriteFile(t, ttyUSB0, "")
+	mustWriteFile(t, ttyUSB2, "")
+
+	cfg := config.Default()
+	cfg.ATDevice = "/dev/ttyUSB4"
+	detector := NewLinuxDetector(cfg)
+	detector.devDir = devDir
+	detector.atProbe = deadlineATProber{okDevice: ttyUSB2}
+
+	got, err := detector.discoverATDevice(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != ttyUSB2 {
+		t.Fatalf("discoverATDevice() = %q, want %q", got, ttyUSB2)
+	}
+}
+
+func TestLinuxDetectorPrefersConfiguredATDevice(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	slowDevice := filepath.Join(devDir, "ttyUSB0")
+	atDevice := filepath.Join(devDir, "ttyUSB2")
+	mustWriteFile(t, slowDevice, "")
+	mustWriteFile(t, atDevice, "")
+
+	cfg := config.Default()
+	cfg.ATDevice = "/dev/ttyUSB2"
+	detector := NewLinuxDetector(cfg)
+	detector.devDir = devDir
+	prober := &fakeATProber{
+		probeOK: map[string]bool{atDevice: true},
+	}
+	detector.atProbe = prober
+
+	got, err := detector.discoverATDevice(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != atDevice {
+		t.Fatalf("discoverATDevice() = %q, want %q", got, atDevice)
+	}
+	if prober.probes != 1 {
+		t.Fatalf("AT probes = %d, want 1 configured-device probe", prober.probes)
+	}
+	if fmt.Sprint(prober.probed) != fmt.Sprint([]string{atDevice}) {
+		t.Fatalf("probed = %#v, want only %#v", prober.probed, atDevice)
+	}
+}
+
+func TestLinuxDetectorDoesNotCacheATFailureWhenDiscoveryContextExpires(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	sysDir := filepath.Join(root, "sys")
+	atDevice := filepath.Join(devDir, "ttyUSB2")
+	mustWriteFile(t, atDevice, "")
+	mustWriteFile(t, filepath.Join(devDir, "cdc-wdm0"), "")
+	mustWriteFile(t, filepath.Join(sysDir, "class", "net", "wwan0", "operstate"), "up\n")
+
+	cfg := config.Default()
+	cfg.Enabled = true
+	detector := NewLinuxDetector(cfg)
+	detector.devDir = devDir
+	detector.sysDir = sysDir
+	detector.atProbe = blockingATProber{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	if _, err := detector.Detect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if detector.staticChecked {
+		t.Fatal("staticChecked = true, want false after discovery context timeout")
+	}
+
+	prober := &fakeATProber{
+		probeOK: map[string]bool{atDevice: true},
+		responses: map[string]string{
+			atDevice + " AT+CPIN?": "\r\n+CPIN: READY\r\n\r\nOK\r\n",
+		},
+	}
+	detector.atProbe = prober
+
+	snapshot, err := detector.Detect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.ATDevice != atDevice {
+		t.Fatalf("ATDevice = %q, want %q after retry", snapshot.ATDevice, atDevice)
+	}
+}
+
+func TestLinuxDetectorTreatsCandidateTimeoutAsTemporaryDiscoveryFailure(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	mustWriteFile(t, filepath.Join(devDir, "ttyUSB2"), "")
+
+	cfg := config.Default()
+	detector := NewLinuxDetector(cfg)
+	detector.devDir = devDir
+	detector.atProbe = deadlineATProber{}
+
+	_, err := detector.discoverATDevice(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("discoverATDevice() error = %v, want context deadline exceeded", err)
+	}
+}
+
+func TestLinuxDetectorATCandidatesScanTTYUSBInOrder(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	for _, name := range []string{"ttyUSB0", "ttyUSB1", "ttyUSB2", "ttyUSB3"} {
+		mustWriteFile(t, filepath.Join(devDir, name), "")
+	}
+
+	cfg := config.Default()
+	detector := NewLinuxDetector(cfg)
+	detector.devDir = devDir
+
+	got := detector.ttyUSBCandidates()
+	want := []string{
+		filepath.Join(devDir, "ttyUSB0"),
+		filepath.Join(devDir, "ttyUSB1"),
+		filepath.Join(devDir, "ttyUSB2"),
+		filepath.Join(devDir, "ttyUSB3"),
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("ttyUSBCandidates() = %#v, want %#v", got, want)
+	}
 }
 
 func TestLinuxDetectorDiscoversATPortForQMI(t *testing.T) {
@@ -84,7 +250,7 @@ func TestLinuxDetectorDiscoversATPortForQMI(t *testing.T) {
 	}
 }
 
-func TestLinuxDetectorQMIFastPathUsesIPRouteAndGatewayPing(t *testing.T) {
+func TestLinuxDetectorQMIFastPathUsesIPAndDefaultRouteWithoutGatewayPing(t *testing.T) {
 	root := t.TempDir()
 	devDir := filepath.Join(root, "dev")
 	sysDir := filepath.Join(root, "sys")
@@ -97,11 +263,13 @@ func TestLinuxDetectorQMIFastPathUsesIPRouteAndGatewayPing(t *testing.T) {
 	oldDefaultRoute := hasDefaultRouteFunc
 	oldDefaultGateway := defaultGatewayFunc
 	oldPingGateway := pingGatewayFunc
+	oldQMICurrent := qmiCurrentFunc
 	defer func() {
 		ipv4AddressFunc = oldIPv4Address
 		hasDefaultRouteFunc = oldDefaultRoute
 		defaultGatewayFunc = oldDefaultGateway
 		pingGatewayFunc = oldPingGateway
+		qmiCurrentFunc = oldQMICurrent
 	}()
 	ipv4AddressFunc = func(ctx context.Context, iface string) string {
 		if iface == "wwan0" {
@@ -119,7 +287,10 @@ func TestLinuxDetectorQMIFastPathUsesIPRouteAndGatewayPing(t *testing.T) {
 		return ""
 	}
 	pingGatewayFunc = func(ctx context.Context, iface string, gateway string) bool {
-		return iface == "wwan0" && gateway == "10.1.2.1"
+		return false
+	}
+	qmiCurrentFunc = func(ctx context.Context, qmiDevice string) (bool, error) {
+		return qmiDevice == filepath.Join(devDir, "cdc-wdm0"), nil
 	}
 
 	cfg := config.Default()
@@ -142,8 +313,85 @@ func TestLinuxDetectorQMIFastPathUsesIPRouteAndGatewayPing(t *testing.T) {
 	if snapshot.Gateway != "10.1.2.1" {
 		t.Fatalf("Gateway = %q, want 10.1.2.1", snapshot.Gateway)
 	}
+	if !snapshot.SIMPresent || snapshot.SIMStatus != "ready" {
+		t.Fatalf("SIM state = %t/%q, want present/ready", snapshot.SIMPresent, snapshot.SIMStatus)
+	}
+	if !snapshot.NetworkRegistered || snapshot.NetworkStatus != "registered" {
+		t.Fatalf("network state = %t/%q, want registered", snapshot.NetworkRegistered, snapshot.NetworkStatus)
+	}
 	if containsCommand(prober.commands, atDevice+" AT+CPIN?") {
 		t.Fatalf("commands = %#v, did not want SIM query on connected QMI fast path", prober.commands)
+	}
+}
+
+func TestLinuxDetectorQMIFastPathRequiresCurrentSettings(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	sysDir := filepath.Join(root, "sys")
+	atDevice := filepath.Join(devDir, "ttyUSB1")
+	mustWriteFile(t, atDevice, "")
+	mustWriteFile(t, filepath.Join(devDir, "cdc-wdm0"), "")
+	mustWriteFile(t, filepath.Join(sysDir, "class", "net", "wwan0", "operstate"), "up\n")
+
+	oldIPv4Address := ipv4AddressFunc
+	oldDefaultRoute := hasDefaultRouteFunc
+	oldDefaultGateway := defaultGatewayFunc
+	oldQMICurrent := qmiCurrentFunc
+	defer func() {
+		ipv4AddressFunc = oldIPv4Address
+		hasDefaultRouteFunc = oldDefaultRoute
+		defaultGatewayFunc = oldDefaultGateway
+		qmiCurrentFunc = oldQMICurrent
+	}()
+	ipv4AddressFunc = func(ctx context.Context, iface string) string {
+		return "10.1.2.100"
+	}
+	hasDefaultRouteFunc = func(ctx context.Context, iface string) bool {
+		return true
+	}
+	defaultGatewayFunc = func(ctx context.Context, iface string) string {
+		return "10.1.2.1"
+	}
+	qmiCurrentFunc = func(ctx context.Context, qmiDevice string) (bool, error) {
+		return false, nil
+	}
+
+	cfg := config.Default()
+	cfg.Enabled = true
+	detector := NewLinuxDetector(cfg)
+	detector.devDir = devDir
+	detector.sysDir = sysDir
+	detector.atProbe = &fakeATProber{
+		probeOK: map[string]bool{atDevice: true},
+		responses: map[string]string{
+			atDevice + " AT+CPIN?": "\r\n+CPIN: READY\r\n\r\nOK\r\n",
+		},
+	}
+
+	snapshot, err := detector.Detect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Connected {
+		t.Fatalf("Connected = true, want false without QMI current settings: %+v", snapshot)
+	}
+}
+
+func TestFirstQMISettingParsesEC20CurrentSettings(t *testing.T) {
+	output := `[/dev/cdc-wdm0] Current settings retrieved:
+           IP Family: IPv4
+        IPv4 address: 10.6.181.55
+    IPv4 subnet mask: 255.255.255.240
+IPv4 gateway address: 10.6.181.56
+    IPv4 primary DNS: 219.141.136.10
+  IPv4 secondary DNS: 219.141.140.10
+                 MTU: 1500
+`
+	if got := firstQMISetting(output, `(?i)IPv4 address:\s*'?([0-9.]+)'?`); got != "10.6.181.55" {
+		t.Fatalf("IPv4 address = %q, want 10.6.181.55", got)
+	}
+	if got := firstQMISetting(output, `(?i)IPv4 gateway address:\s*'?([0-9.]+)'?`); got != "10.6.181.56" {
+		t.Fatalf("IPv4 gateway = %q, want 10.6.181.56", got)
 	}
 }
 
@@ -312,6 +560,12 @@ func TestLinuxDetectorECMFastPathSkipsSIMAndRegistrationWhenConnected(t *testing
 	}
 	if !snapshot.Connected {
 		t.Fatalf("Connected = false, want true: %+v", snapshot)
+	}
+	if !snapshot.SIMPresent || snapshot.SIMStatus != "ready" {
+		t.Fatalf("SIM state = %t/%q, want present/ready", snapshot.SIMPresent, snapshot.SIMStatus)
+	}
+	if !snapshot.NetworkRegistered || snapshot.NetworkStatus != "registered" {
+		t.Fatalf("network state = %t/%q, want registered", snapshot.NetworkRegistered, snapshot.NetworkStatus)
 	}
 	if containsCommand(prober.commands, atDevice+" AT+CPIN?") || containsCommand(prober.commands, atDevice+" AT+CEREG?") || containsCommand(prober.commands, atDevice+" AT+CREG?") {
 		t.Fatalf("commands = %#v, did not want SIM or registration queries on connected ECM fast path", prober.commands)

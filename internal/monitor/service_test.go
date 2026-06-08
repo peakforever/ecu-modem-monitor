@@ -110,6 +110,49 @@ func TestServiceDoesNotIncrementFailureCountWhenRecoveryFails(t *testing.T) {
 	}
 }
 
+func TestServiceStoresDetectedATDevice(t *testing.T) {
+	cfg := config.Default()
+	cfg.Enabled = true
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "mobile-wan.json")
+	if err := os.WriteFile(configPath, []byte(`{"enable":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statusPath := filepath.Join(dir, "status.json")
+	service := NewService(
+		cfg,
+		staticDetector{snapshot: modem.Snapshot{
+			Enabled:      true,
+			ModemPresent: true,
+			SIMPresent:   true,
+			ATDevice:     "/dev/ttyUSB2",
+			Connected:    true,
+			CheckedAt:    time.Now().UTC(),
+		}},
+		recovery.NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil))),
+		status.NewWriter(statusPath),
+		NewStateMachine(),
+		slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	)
+	service.SetConfigPath(configPath)
+
+	if err := service.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.ATDevice != "/dev/ttyUSB2" {
+		t.Fatalf("stored ATDevice = %q, want /dev/ttyUSB2", stored.ATDevice)
+	}
+	if !stored.Enabled {
+		t.Fatal("stored Enabled = false, want true")
+	}
+}
+
 type sequenceDetector struct {
 	snapshots []modem.Snapshot
 	index     int

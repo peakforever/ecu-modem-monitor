@@ -20,8 +20,8 @@ The service is organized as a small pipeline:
 - `cmd/ecu-modem-monitor` parses flags, loads config, wires the detector,
   recovery engine, status writer, and monitor service.
 - `internal/config` reads `/etc/ecu/mobile-wan.json`. The runtime config file
-  currently accepts only `enable: true/false`; if the file is missing, mobile
-  WAN defaults to disabled.
+  accepts `enable: true/false` and an optional `at_device`; if the file is
+  missing, mobile WAN defaults to disabled.
 - `internal/modem` detects hardware and link state. It discovers the AT port,
   detects QMI or ECM mode, checks SIM and registration state, then verifies the
   mode-specific link conditions.
@@ -49,9 +49,10 @@ On startup:
 Each monitor iteration runs in this order:
 
 1. Create a modem snapshot.
-2. On the first successful hardware pass only, discover static hardware facts:
-   AT port, modem mode, QMI device, and network interface. These values are
-   cached until the process restarts.
+2. On the first successful hardware pass only, validate the configured
+   `at_device` if present; otherwise discover the AT port, modem mode, QMI
+   device, and network interface. These values are cached until the process
+   restarts, and a detected AT port is written back to the config file.
 3. Check whether modem hardware is present.
 4. If `enable=false`, write disabled status after hardware detection and skip
    recovery.
@@ -154,8 +155,9 @@ The install target places the binary at `/usr/bin/modem-monitor`, installs the
 systemd unit as `modem-monitor.service`, and installs the example config under
 `/etc/ecu/`.
 
-QMI and ECM dialing are implemented by the Go service. QMI uses `qmicli`
-directly and does not require `/usr/bin/qmi-dial.sh`. ECM brings the detected
+QMI and ECM dialing are implemented by the Go service. QMI uses `qmi-network`
+to manage the WDS session lifecycle and `qmicli` to read current settings; it
+does not require `/usr/bin/qmi-dial.sh`. ECM brings the detected
 ECM interface up, then runs `udhcpc -i <iface> -q -n` or falls back to
 `dhclient -1 <iface>`.
 

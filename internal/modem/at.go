@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +26,7 @@ type ATProberWithTimeout interface {
 type SerialATProber struct{}
 
 func (SerialATProber) Probe(ctx context.Context, device string) (bool, error) {
-	response, err := runATCommand(ctx, slog.Default(), device, "AT", 2*time.Second)
+	response, err := runATProbeChild(ctx, device)
 	if err != nil {
 		return false, err
 	}
@@ -38,6 +41,48 @@ func (SerialATProber) CommandTimeout(ctx context.Context, device string, command
 	return runATCommand(ctx, slog.Default(), device, command, timeout)
 }
 
+const (
+	atProbeChildEnv       = "ECU_MODEM_MONITOR_AT_PROBE_CHILD"
+	atProbeChildDeviceEnv = "ECU_MODEM_MONITOR_AT_PROBE_DEVICE"
+)
+
+func RunATProbeChild(ctx context.Context) int {
+	device := os.Getenv(atProbeChildDeviceEnv)
+	if device == "" {
+		return 2
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	response, err := runATCommand(ctx, logger, device, "AT", 2*time.Second)
+	if err != nil {
+		return 1
+	}
+	if strings.Contains(response, "OK") {
+		return 0
+	}
+	return 1
+}
+
+func runATProbeChild(ctx context.Context, device string) (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, exe)
+	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Env = append(os.Environ(),
+		atProbeChildEnv+"=1",
+		atProbeChildDeviceEnv+"="+device,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return string(output), err
+	}
+	return "OK", nil
+}
+
 func runATCommand(ctx context.Context, logger *slog.Logger, device string, command string, timeout time.Duration) (string, error) {
 	logger.Info("opening AT device", "device", device, "command", command)
 	fd, err := syscall.Open(device, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
@@ -50,10 +95,9 @@ func runATCommand(ctx context.Context, logger *slog.Logger, device string, comma
 	if err := configureSerial(fd); err != nil {
 		return "", err
 	}
-	if err := syscall.SetNonblock(fd, false); err != nil {
+	if err := syscall.SetNonblock(fd, true); err != nil {
 		return "", err
 	}
-
 	logger.Info("writing AT command", "device", device, "command", command)
 	if err := writeAll(ctx, fd, []byte(command+"\r"), timeout); err != nil {
 		return "", err
@@ -70,12 +114,12 @@ func runATCommand(ctx context.Context, logger *slog.Logger, device string, comma
 		default:
 		}
 
-		readable, err := waitReadable(fd, time.Until(deadline))
+		readable, err := waitReadable(ctx, fd, time.Until(deadline))
 		if err != nil {
 			return response.String(), err
 		}
 		if !readable {
-			break
+			continue
 		}
 
 		n, err := syscall.Read(fd, buf)
@@ -90,6 +134,9 @@ func runATCommand(ctx context.Context, logger *slog.Logger, device string, comma
 		if err == nil {
 			continue
 		}
+		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+			continue
+		}
 		return response.String(), err
 	}
 	if response.Len() == 0 {
@@ -99,9 +146,18 @@ func runATCommand(ctx context.Context, logger *slog.Logger, device string, comma
 	return response.String(), nil
 }
 
-func waitReadable(fd int, timeout time.Duration) (bool, error) {
+func waitReadable(ctx context.Context, fd int, timeout time.Duration) (bool, error) {
 	if timeout <= 0 {
 		return false, nil
+	}
+	const contextPollInterval = 100 * time.Millisecond
+	if timeout > contextPollInterval {
+		timeout = contextPollInterval
+	}
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	default:
 	}
 	var readfds syscall.FdSet
 	fdSet(fd, &readfds)
@@ -143,7 +199,7 @@ func configureSerial(fd int) error {
 	term.Cflag &^= syscall.CSIZE | syscall.PARENB | syscall.CSTOPB
 	term.Cflag |= syscall.CS8 | syscall.CREAD | syscall.CLOCAL | syscall.B115200
 	term.Cc[syscall.VMIN] = 0
-	term.Cc[syscall.VTIME] = 5
+	term.Cc[syscall.VTIME] = 0
 
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&term))); errno != 0 {
 		return errno

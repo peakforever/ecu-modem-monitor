@@ -178,9 +178,13 @@ configuration file, not in the current mobile WAN enable/config file.
 The Go service performs QMI dial using:
 
 ```sh
-qmicli -p -d /dev/cdc-wdm0 --wds-start-network=ip-type=4 --client-no-release-cid
+qmi-network --profile=/run/ecu/modem-monitor/qmi-network.conf /dev/cdc-wdm0 start
 qmicli -p -d /dev/cdc-wdm0 --wds-get-current-settings
 ```
+
+`qmi-network` owns and reuses the WDS CID and packet data handle, avoiding
+orphaned clients across repeated recovery attempts. The generated profile uses
+IPv4 and qmi-proxy.
 
 Then it configures Linux networking:
 

@@ -21,6 +21,7 @@ var (
 	hasDefaultRouteFunc = hasDefaultRoute
 	defaultGatewayFunc  = defaultGateway
 	pingGatewayFunc     = pingGateway
+	qmiCurrentFunc      = qmiCurrentSettings
 )
 
 const (
@@ -32,6 +33,8 @@ const (
 	FaultTypeQMIDial       = "qmi_dial_fault"
 	FaultTypeECMInit       = "ecm_init_fault"
 )
+
+const atProbeTimeout = 2 * time.Second
 
 type Snapshot struct {
 	Enabled           bool      `json:"enable"`
@@ -148,6 +151,7 @@ func (d *LinuxDetector) Detect(ctx context.Context) (Snapshot, error) {
 		}
 		d.detectLink(ctx, &snapshot)
 		if snapshot.Connected {
+			setConnectedRadioState(&snapshot)
 			return snapshot, nil
 		}
 	}
@@ -159,6 +163,7 @@ func (d *LinuxDetector) Detect(ctx context.Context) (Snapshot, error) {
 		d.initializeECM(ctx, &snapshot)
 		d.detectLink(ctx, &snapshot)
 		if snapshot.Connected {
+			setConnectedRadioState(&snapshot)
 			return snapshot, nil
 		}
 	}
@@ -201,6 +206,15 @@ func (d *LinuxDetector) Detect(ctx context.Context) (Snapshot, error) {
 	}
 	d.detectLink(ctx, &snapshot)
 	return snapshot, nil
+}
+
+func setConnectedRadioState(snapshot *Snapshot) {
+	// An active cellular data session proves that the SIM is usable and the
+	// modem is registered. Keep the connected fast path free of extra AT I/O.
+	snapshot.SIMPresent = true
+	snapshot.SIMStatus = "ready"
+	snapshot.NetworkRegistered = true
+	snapshot.NetworkStatus = "registered"
 }
 
 func (d *LinuxDetector) detectInterfaceState(snapshot *Snapshot) error {
@@ -258,6 +272,9 @@ func (d *LinuxDetector) detectStatic(ctx context.Context, snapshot *Snapshot) {
 		snapshot.ATDevice = ""
 		snapshot.DetectionNotes = atErr.Error()
 		d.logger.Info("AT port not detected", "error", atErr)
+		if errors.Is(atErr, context.Canceled) || errors.Is(atErr, context.DeadlineExceeded) {
+			return
+		}
 	}
 
 	d.logger.Info("detecting modem mode and network interface")
@@ -275,12 +292,45 @@ func (d *LinuxDetector) detectStatic(ctx context.Context, snapshot *Snapshot) {
 }
 
 func (d *LinuxDetector) discoverATDevice(ctx context.Context) (string, error) {
+	if d.cfg.ATDevice != "" {
+		device := d.devicePath(d.cfg.ATDevice)
+		if pathExists(device) {
+			d.logger.Info("probing configured AT device", "device", device)
+			ok, err := d.probeATDevice(ctx, device)
+			if err == nil && ok {
+				return device, nil
+			}
+			if err != nil {
+				d.logger.Info("configured AT device probe failed", "device", device, "error", err)
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					if ctx.Err() != nil {
+						return "", ctx.Err()
+					}
+				}
+			} else {
+				d.logger.Info("configured AT device did not respond OK", "device", device)
+			}
+		} else {
+			d.logger.Info("configured AT device does not exist", "device", device)
+		}
+	}
+
 	devices := d.ttyUSBCandidates()
 	d.logger.Info("AT candidate ports found", "count", len(devices))
+	probeTimedOut := false
 	for _, device := range devices {
+		if d.cfg.ATDevice != "" && device == d.devicePath(d.cfg.ATDevice) {
+			continue
+		}
 		d.logger.Info("probing AT candidate", "device", device)
-		ok, err := d.atProbe.Probe(ctx, device)
+		ok, err := d.probeATDevice(ctx, device)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				probeTimedOut = true
+			}
 			d.logger.Info("AT candidate probe failed", "device", device, "error", err)
 			continue
 		}
@@ -289,7 +339,16 @@ func (d *LinuxDetector) discoverATDevice(ctx context.Context) (string, error) {
 		}
 		d.logger.Info("AT candidate did not respond OK", "device", device)
 	}
+	if probeTimedOut {
+		return "", context.DeadlineExceeded
+	}
 	return "", errors.New("AT port not found")
+}
+
+func (d *LinuxDetector) probeATDevice(ctx context.Context, device string) (bool, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, atProbeTimeout)
+	defer cancel()
+	return d.atProbe.Probe(probeCtx, device)
 }
 
 func (d *LinuxDetector) ttyUSBCandidates() []string {
@@ -401,8 +460,15 @@ func (d *LinuxDetector) detectLink(ctx context.Context, snapshot *Snapshot) {
 	snapshot.Gateway = defaultGatewayFunc(ctx, snapshot.Interface)
 	switch snapshot.Mode {
 	case config.ModeQMI:
-		gatewayReachable := snapshot.Gateway != "" && pingGatewayFunc(ctx, snapshot.Interface, snapshot.Gateway)
-		snapshot.Connected = snapshot.IPAddress != "" && snapshot.DefaultRoute && gatewayReachable
+		qmiCurrent := false
+		if snapshot.QMIDevice != "" {
+			var err error
+			qmiCurrent, err = qmiCurrentFunc(ctx, snapshot.QMIDevice)
+			if err != nil {
+				snapshot.DetectionNotes = appendDetectionNote(snapshot.DetectionNotes, err.Error())
+			}
+		}
+		snapshot.Connected = snapshot.IPAddress != "" && snapshot.DefaultRoute && qmiCurrent
 		if snapshot.Connected {
 			snapshot.DialStatus = "connected"
 		} else {
@@ -606,4 +672,26 @@ func pingGateway(ctx context.Context, iface string, gateway string) bool {
 	}
 	err := exec.CommandContext(ctx, "ping", "-I", iface, "-c", "1", "-W", "2", gateway).Run()
 	return err == nil
+}
+
+func qmiCurrentSettings(ctx context.Context, qmiDevice string) (bool, error) {
+	if qmiDevice == "" {
+		return false, nil
+	}
+	output, err := exec.CommandContext(ctx, "qmicli", "-p", "-d", qmiDevice, "--wds-get-current-settings").CombinedOutput()
+	if err != nil {
+		return false, fmt.Errorf("QMI current settings failed: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	text := string(output)
+	return firstQMISetting(text, `(?i)IPv4 address:\s*'?([0-9.]+)'?`) != "" &&
+		firstQMISetting(text, `(?i)IPv4 gateway address:\s*'?([0-9.]+)'?`) != "", nil
+}
+
+func firstQMISetting(output string, pattern string) string {
+	re := regexp.MustCompile(pattern)
+	match := re.FindStringSubmatch(output)
+	if len(match) < 2 {
+		return ""
+	}
+	return match[1]
 }
