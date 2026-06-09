@@ -178,7 +178,7 @@ configuration file, not in the current mobile WAN enable/config file.
 The Go service performs QMI dial using:
 
 ```sh
-qmi-network --profile=/run/ecu/modem-monitor/qmi-network.conf /dev/cdc-wdm0 start
+qmi-network --profile=/run/ecu-modem-monitor/qmi-network.conf /dev/cdc-wdm0 start
 qmicli -p -d /dev/cdc-wdm0 --wds-get-current-settings
 ```
 
@@ -200,7 +200,7 @@ If MTU is available, it is applied to the interface.
 DNS returned by QMI is written to:
 
 ```text
-/run/ecu/modem-monitor/resolv.conf
+/run/ecu-modem-monitor/resolv.conf
 ```
 
 ## Removed Old QMI Behavior

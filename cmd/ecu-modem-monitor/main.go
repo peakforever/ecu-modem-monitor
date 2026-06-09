@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultConfigPath = "/etc/ecu/mobile-wan.json"
-	defaultStatusPath = "/run/ecu/modem-monitor/modem-status.json"
+	defaultStatusPath = "/run/ecu-modem-monitor/modem-status.json"
 )
 
 var version = "dev"

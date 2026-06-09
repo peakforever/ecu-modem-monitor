@@ -7,7 +7,7 @@ GOARCH := arm
 GOARM := 7
 CGO_ENABLED := 0
 
-BINARY_NAME := modem-monitor
+BINARY_NAME := ecu-modem-monitor
 CMD := ./cmd/ecu-modem-monitor
 OUTPUT_DIR := bin
 DEPLOY_FILE := $(OUTPUT_DIR)/$(BINARY_NAME)
@@ -18,7 +18,7 @@ DEPLOY_USER ?= ecu
 DEPLOY_PATH ?= /tmp
 REMOTE_DEST ?= /usr/bin
 SYSTEMD_DIR ?= /etc/systemd/system
-SERVICE_NAME := modem-monitor.service
+SERVICE_NAME := ecu-modem-monitor.service
 SERVICE_FILE := deployments/systemd/$(SERVICE_NAME)
 
 .PHONY: all build test fmt vet clean install deploy commit help

@@ -63,8 +63,8 @@ func NewEngine(cfg config.Config, logger *slog.Logger) *Engine {
 		lookPath:       exec.LookPath,
 		writeFile:      os.WriteFile,
 		sleep:          time.Sleep,
-		dnsPath:        "/run/ecu/modem-monitor/resolv.conf",
-		qmiProfilePath: "/run/ecu/modem-monitor/qmi-network.conf",
+		dnsPath:        "/run/ecu-modem-monitor/resolv.conf",
+		qmiProfilePath: "/run/ecu-modem-monitor/qmi-network.conf",
 	}
 }
 

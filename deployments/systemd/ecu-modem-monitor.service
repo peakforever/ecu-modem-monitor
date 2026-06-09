@@ -4,10 +4,10 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/modem-monitor
+ExecStart=/usr/bin/ecu-modem-monitor
 Restart=always
 RestartSec=5s
-RuntimeDirectory=ecu/modem-monitor
+RuntimeDirectory=ecu-modem-monitor
 
 [Install]
 WantedBy=multi-user.target

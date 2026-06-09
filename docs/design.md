@@ -19,13 +19,13 @@ EC20 or EC200 has different ttyUSB port, so before AT command operation ,should 
 - No GPIO-controlled hard reset for the modem.
 - Only software reset via AT+CFUN=1,1 is available.
 - The application must operate continuously without manual intervention.
-- Status information must be written to /run/ecu/modem-monitor/modem-status.json.
+- Status information must be written to /run/ecu-modem-monitor/modem-status.json.
 
 ## Goals
 - Support QMI and ECM modes
 - Monitor connection state
 - Recover automatically from faults
-- Write status to /run/ecu/modem-monitor/modem-status.json
+- Write status to /run/ecu-modem-monitor/modem-status.json
 - Read configuration from /etc/ecu/mobile-wan.json
 
 ## Architecture
@@ -127,7 +127,7 @@ QMI dialing is implemented inside the Go service and does not require
 `/usr/bin/qmi-dial.sh`. The service starts the IPv4 WDS session, reads current
 settings with `qmicli`, configures the QMI interface IP, default route, and MTU,
 and writes returned DNS servers to
-`/run/ecu/modem-monitor/resolv.conf`.
+`/run/ecu-modem-monitor/resolv.conf`.
 
 ## Build and Development Workflow
 
@@ -136,10 +136,10 @@ linting, and building.
 
 The Makefile must support the following targets:
 
-- make build: build the modem-monitor binary for the host platform
+- make build: build the ecu-modem-monitor binary for i.MX6UL
 - make test: run all Go unit tests
 - make fmt: format all Go source files
 - make vet: run go vet
 - make clean: remove build artifacts
-- make install: install the binary to /usr/bin/modem-monitor
+- make install: install the binary to /usr/bin/ecu-modem-monitor
 - make package-check: verify required packaging files exist

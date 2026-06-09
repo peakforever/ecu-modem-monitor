@@ -9,7 +9,7 @@ ECU industrial gateway modem monitor for Quectel QMI/ECM cellular modules.
 - `internal/modem`: Linux modem and network state detection
 - `internal/monitor`: state machine and monitor loop
 - `internal/recovery`: standard QMI re-dial, CFUN reset, and fault logging hooks
-- `internal/status`: atomic status writer for `/run/ecu/modem-monitor/modem-status.json`
+- `internal/status`: atomic status writer for `/run/ecu-modem-monitor/modem-status.json`
 - `configs`: example runtime configuration
 - `deployments/systemd`: systemd unit template
 
@@ -112,7 +112,7 @@ QMI recovery currently follows this order:
 - If SIM and registration are ready but QMI network is not connected, mark
   `qmi_dial_fault`, start QMI with `qmicli`, read current settings, configure
   `wwan0` IP/default route/MTU, and write DNS to
-  `/run/ecu/modem-monitor/resolv.conf`.
+  `/run/ecu-modem-monitor/resolv.conf`.
 - On the fifteenth consecutive network failure, send `AT+CFUN=1,1`, increment
   `cfun_reset_count`, and clear the network fault count.
 
@@ -144,8 +144,10 @@ make vet
 
 `make build` targets the i.MX6UL ARM Cortex-A7 CPU with
 `GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0`. The optimized prebuilt artifact
-is written to `bin/modem-monitor` so the Yocto Zeus recipe can install it
+is written to `bin/ecu-modem-monitor` so the Yocto Zeus recipe can install it
 directly from the Git repository.
+
+The prebuilt Yocto Zeus recipe is available under [`yocto/`](yocto/README.md).
 
 ## Install
 
@@ -153,8 +155,8 @@ directly from the Git repository.
 sudo make install
 ```
 
-The install target places the binary at `/usr/bin/modem-monitor`, installs the
-systemd unit as `modem-monitor.service`, and installs the example config under
+The install target places the binary at `/usr/bin/ecu-modem-monitor`, installs the
+systemd unit as `ecu-modem-monitor.service`, and installs the example config under
 `/etc/ecu/`.
 
 ## Deploy
