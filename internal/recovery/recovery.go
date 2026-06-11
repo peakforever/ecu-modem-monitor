@@ -157,11 +157,14 @@ func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
 		e.logger.Info("QMI network session already exists, reusing it", "qmi_device", snapshot.QMIDevice)
 	}
 	output, err := e.qmiCurrentSettings(ctx, snapshot.QMIDevice)
-	if alreadyStarted && isQMIOutOfCall(err) {
+	if alreadyStarted && err != nil && ctx.Err() == nil {
 		e.logger.Info("QMI network state is stale, cleaning it before redial", "qmi_device", snapshot.QMIDevice)
 		stopArgs := []string{"qmi-network", "--profile=" + e.qmiProfilePath, snapshot.QMIDevice, "stop"}
 		if stopErr := e.commandRunner(ctx, stopArgs); stopErr != nil {
 			e.logger.Info("QMI stale session cleanup returned an error, retrying start", "qmi_device", snapshot.QMIDevice, "error", stopErr)
+		}
+		if removeErr := os.Remove(qmiNetworkStatePath(snapshot.QMIDevice)); removeErr != nil && !os.IsNotExist(removeErr) {
+			return fmt.Errorf("QMI dial failed: remove stale qmi-network state: %w", removeErr)
 		}
 		if startErr := e.commandRunner(ctx, networkStartArgs); startErr != nil {
 			return startErr
@@ -203,10 +206,6 @@ func isQMINetworkAlreadyStarted(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "cannot re-start network, PDH already exists")
 }
 
-func isQMIOutOfCall(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "OutOfCall")
-}
-
 func (e *Engine) qmiCurrentSettings(ctx context.Context, qmiDevice string) (string, error) {
 	settingsArgs := []string{"qmicli", "-p", "-d", qmiDevice, "--wds-get-current-settings"}
 	if cid := qmiNetworkCID(qmiDevice); cid != "" {
@@ -216,8 +215,7 @@ func (e *Engine) qmiCurrentSettings(ctx context.Context, qmiDevice string) (stri
 }
 
 func qmiNetworkCID(qmiDevice string) string {
-	statePath := filepath.Join("/tmp", "qmi-network-state-"+filepath.Base(qmiDevice))
-	data, err := os.ReadFile(statePath)
+	data, err := os.ReadFile(qmiNetworkStatePath(qmiDevice))
 	if err != nil {
 		return ""
 	}
@@ -228,6 +226,10 @@ func qmiNetworkCID(qmiDevice string) string {
 		}
 	}
 	return ""
+}
+
+func qmiNetworkStatePath(qmiDevice string) string {
+	return filepath.Join("/tmp", "qmi-network-state-"+filepath.Base(qmiDevice))
 }
 
 func (e *Engine) writeQMINetworkProfile() error {

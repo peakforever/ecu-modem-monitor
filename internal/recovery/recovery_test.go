@@ -261,6 +261,69 @@ func TestRecoverQMIDialCleansStaleQMINetworkSession(t *testing.T) {
 	}
 }
 
+func TestRecoverQMIDialReplacesTimedOutStaleCID(t *testing.T) {
+	cfg := config.Default()
+	qmiDevice := "/dev/cdc-wdm-stale-cid-test"
+	statePath := qmiNetworkStatePath(qmiDevice)
+	if err := os.WriteFile(statePath, []byte("CID=\"7\"\nPDH=\"123\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(statePath)
+
+	var commands []string
+	startCalls := 0
+	settingsCalls := 0
+	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	engine.dnsPath = filepath.Join(t.TempDir(), "resolv.conf")
+	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
+	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == engine.qmiProfilePath {
+			return os.WriteFile(path, data, perm)
+		}
+		return nil
+	}
+	engine.commandRunner = func(ctx context.Context, args []string) error {
+		commands = append(commands, fmt.Sprint(args))
+		if args[0] == "qmi-network" && args[len(args)-1] == "start" {
+			startCalls++
+			if startCalls == 1 {
+				return fmt.Errorf("exit status 3: cannot re-start network, PDH already exists")
+			}
+		}
+		if args[0] == "qmi-network" && args[len(args)-1] == "stop" {
+			return fmt.Errorf("Transaction timed out")
+		}
+		return nil
+	}
+	engine.commandOutput = func(ctx context.Context, args []string) (string, error) {
+		commands = append(commands, fmt.Sprint(args))
+		settingsCalls++
+		if settingsCalls == 1 {
+			return "", fmt.Errorf("qmicli failed: Transaction timed out; Client ID not released: CID: '7'")
+		}
+		return "IPv4 address: '10.10.1.20'\nIPv4 subnet mask: '255.255.255.252'\nIPv4 gateway address: '10.10.1.21'\n", nil
+	}
+
+	_, err := engine.Recover(context.Background(), Input{
+		State: "Recovering", FailureCount: 1,
+		Snapshot: modem.Snapshot{Mode: config.ModeQMI, QMIDevice: qmiDevice, Interface: "wwan0", SIMStatus: "ready", FaultType: modem.FaultTypeQMIDial},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if startCalls != 2 || settingsCalls != 2 {
+		t.Fatalf("start calls = %d, settings calls = %d, commands = %#v", startCalls, settingsCalls, commands)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("stale qmi-network state still exists: %v", err)
+	}
+	wantFirstSettings := "[qmicli -p -d " + qmiDevice + " --wds-get-current-settings --client-cid=7 --client-no-release-cid]"
+	wantSecondSettings := "[qmicli -p -d " + qmiDevice + " --wds-get-current-settings]"
+	if !containsString(commands, wantFirstSettings) || !containsString(commands, wantSecondSettings) {
+		t.Fatalf("commands = %#v, want stale CID query %q followed by fresh query %q", commands, wantFirstSettings, wantSecondSettings)
+	}
+}
+
 func containsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {
