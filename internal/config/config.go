@@ -23,7 +23,6 @@ type Config struct {
 	NetworkInterface    string        `json:"network_interface"`
 	PollInterval        time.Duration `json:"-"`
 	PollIntervalSeconds int           `json:"poll_interval_seconds"`
-	FaultLogPath        string        `json:"fault_log_path"`
 	CFUNResetAfter      int           `json:"cfun_reset_after"`
 }
 
@@ -113,7 +112,6 @@ func Default() Config {
 		QMIDevice:           "/dev/cdc-wdm0",
 		NetworkInterface:    "wwan0",
 		PollIntervalSeconds: 20,
-		FaultLogPath:        "/var/log/ecu-modem-monitor/fault.log",
 		CFUNResetAfter:      15,
 	}
 	normalize(&cfg)
@@ -147,9 +145,6 @@ func normalize(cfg *Config) {
 		cfg.PollIntervalSeconds = 20
 	}
 	cfg.PollInterval = time.Duration(cfg.PollIntervalSeconds) * time.Second
-	if cfg.FaultLogPath == "" {
-		cfg.FaultLogPath = "/var/log/ecu-modem-monitor/fault.log"
-	}
 	if cfg.CFUNResetAfter == 0 {
 		cfg.CFUNResetAfter = 15
 	}

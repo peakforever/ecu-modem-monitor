@@ -1,11 +1,14 @@
 package modem
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -617,13 +620,12 @@ func TestLinuxDetectorLogsECMInitializationFaultAfterThreeAttempts(t *testing.T)
 	devDir := filepath.Join(root, "dev")
 	sysDir := filepath.Join(root, "sys")
 	atDevice := filepath.Join(devDir, "ttyUSB2")
-	faultLog := filepath.Join(root, "fault.log")
 	mustWriteFile(t, atDevice, "")
 	mustWriteFile(t, filepath.Join(sysDir, "class", "net", "usb0", "operstate"), "up\n")
 
 	cfg := config.Default()
 	cfg.Enabled = true
-	cfg.FaultLogPath = faultLog
+	var logOutput bytes.Buffer
 	prober := &fakeTimeoutATProber{
 		fakeATProber: fakeATProber{
 			probeOK: map[string]bool{atDevice: true},
@@ -637,6 +639,7 @@ func TestLinuxDetectorLogsECMInitializationFaultAfterThreeAttempts(t *testing.T)
 	detector.devDir = devDir
 	detector.sysDir = sysDir
 	detector.atProbe = prober
+	detector.SetLogger(slog.New(slog.NewTextHandler(&logOutput, nil)))
 
 	snapshot, err := detector.Detect(context.Background())
 	if err != nil {
@@ -651,12 +654,11 @@ func TestLinuxDetectorLogsECMInitializationFaultAfterThreeAttempts(t *testing.T)
 	if snapshot.FaultType != FaultTypeECMInit {
 		t.Fatalf("FaultType = %q, want %q", snapshot.FaultType, FaultTypeECMInit)
 	}
-	data, err := os.ReadFile(faultLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) == "" {
-		t.Fatal("fault log is empty")
+	logText := logOutput.String()
+	for _, want := range []string{"level=ERROR", `msg="modem fault"`, "mode=ecm", `reason="modem ecm initialization failed"`} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("log output %q does not contain %q", logText, want)
+		}
 	}
 }
 

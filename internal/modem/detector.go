@@ -515,9 +515,7 @@ func (d *LinuxDetector) initializeECM(ctx context.Context, snapshot *Snapshot) {
 	snapshot.FaultType = FaultTypeECMInit
 	snapshot.LastError = "ECM module initialization failed"
 	snapshot.DetectionNotes = appendDetectionNote(snapshot.DetectionNotes, snapshot.LastError)
-	if err := d.writeFault("modem ecm initialization failed", snapshot); err != nil {
-		d.logger.Error("failed to write ECM initialization fault", "error", err)
-	}
+	d.writeFault("modem ecm initialization failed", snapshot)
 }
 
 func (d *LinuxDetector) commandWithTimeout(ctx context.Context, device string, command string, timeout time.Duration) (string, error) {
@@ -602,26 +600,12 @@ func appendDetectionNote(existing string, note string) string {
 	return existing + "; " + note
 }
 
-func (d *LinuxDetector) writeFault(reason string, snapshot *Snapshot) error {
-	if d.cfg.FaultLogPath == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(d.cfg.FaultLogPath), 0o755); err != nil {
-		return err
-	}
-	line := fmt.Sprintf("%s mode=%s reason=%q last_error=%q\n",
-		time.Now().UTC().Format(time.RFC3339),
-		snapshot.Mode,
-		reason,
-		snapshot.LastError,
+func (d *LinuxDetector) writeFault(reason string, snapshot *Snapshot) {
+	d.logger.Error("modem fault",
+		"mode", snapshot.Mode,
+		"reason", reason,
+		"last_error", snapshot.LastError,
 	)
-	file, err := os.OpenFile(d.cfg.FaultLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	_, err = file.WriteString(line)
-	return err
 }
 
 func ipv4Address(ctx context.Context, iface string) string {

@@ -8,7 +8,7 @@ ECU industrial gateway modem monitor for Quectel QMI/ECM cellular modules.
 - `internal/config`: `/etc/ecu/mobile-wan.json` loader
 - `internal/modem`: Linux modem and network state detection
 - `internal/monitor`: state machine and monitor loop
-- `internal/recovery`: standard QMI re-dial, CFUN reset, and fault logging hooks
+- `internal/recovery`: standard QMI re-dial, CFUN reset, and structured fault logging
 - `internal/status`: atomic status writer for `/run/ecu-modem-monitor/modem-status.json`
 - `configs`: example runtime configuration
 - `deployments/systemd`: systemd unit template
@@ -111,8 +111,9 @@ QMI recovery currently follows this order:
   `CFUN=4` then `CFUN=1` cycle.
 - If SIM and registration are ready but QMI network is not connected, mark
   `qmi_dial_fault`, start QMI with `qmicli`, read current settings, configure
-  `wwan0` IP/default route/MTU, and write DNS to
-  `/run/ecu-modem-monitor/resolv.conf`.
+  `wwan0` IP/default route/MTU, and apply returned DNS servers to
+  `systemd-resolved` through `resolvectl` (with `systemd-resolve` as a
+  compatibility fallback).
 - On the fifteenth consecutive network failure, send `AT+CFUN=1,1`, increment
   `cfun_reset_count`, and clear the network fault count.
 
@@ -170,8 +171,8 @@ make deploy DEPLOY_HOST=192.168.1.234 DEPLOY_USER=ecu
 
 Optional parameters include `DEPLOY_PORT`, `INSTALL_DIR`, `SYSTEMD_DIR`, and
 `REMOTE_TMP_DIR`. Deployment does not overwrite `/etc/ecu/mobile-wan.json`.
-The target device must already provide `qmicli`, `qmi-network`, and a DHCP
-client used by ECM mode.
+The target device must already provide `qmicli`, `qmi-network`, `resolvectl` or
+`systemd-resolve`, and a DHCP client used by ECM mode.
 
 QMI and ECM dialing are implemented by the Go service. QMI uses `qmi-network`
 to manage the WDS session lifecycle and `qmicli` to read current settings; it

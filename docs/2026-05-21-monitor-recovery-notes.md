@@ -85,7 +85,7 @@ Rules:
 - Wait up to 2 seconds for `OK`.
 - Retry up to 3 times.
 - On success, wait 5 seconds before continuing.
-- On three failures, mark `ecm_init_fault`, write a fault log, and continue
+- On three failures, mark `ecm_init_fault`, write a structured error log, and continue
   monitoring.
 - After `3,1,1` succeeds, normal recovery must not repeat `QNETDEVCTL`.
 
@@ -197,11 +197,8 @@ ip route replace default via <gateway> dev wwan0
 
 If MTU is available, it is applied to the interface.
 
-DNS returned by QMI is written to:
-
-```text
-/run/ecu-modem-monitor/resolv.conf
-```
+DNS returned by QMI is applied to `systemd-resolved` through `resolvectl`, with
+`systemd-resolve` as a compatibility fallback.
 
 ## Removed Old QMI Behavior
 

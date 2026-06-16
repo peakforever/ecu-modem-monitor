@@ -53,10 +53,12 @@ clean:
 	@echo ">>> Clean complete"
 
 install: build
-	install -d $(DESTDIR)$(REMOTE_DEST)
-	install -m 0755 $(DEPLOY_FILE) $(DESTDIR)$(REMOTE_DEST)/$(BINARY_NAME)
-	install -d $(DESTDIR)$(SYSTEMD_DIR)
-	install -m 0644 $(SERVICE_FILE) $(DESTDIR)$(SYSTEMD_DIR)/$(SERVICE_NAME)
+	mkdir -p $(DESTDIR)$(REMOTE_DEST)
+	cp $(DEPLOY_FILE) $(DESTDIR)$(REMOTE_DEST)/$(BINARY_NAME)
+	chmod 0755 $(DESTDIR)$(REMOTE_DEST)/$(BINARY_NAME)
+	mkdir -p $(DESTDIR)$(SYSTEMD_DIR)
+	cp $(SERVICE_FILE) $(DESTDIR)$(SYSTEMD_DIR)/$(SERVICE_NAME)
+	chmod 0644 $(DESTDIR)$(SYSTEMD_DIR)/$(SERVICE_NAME)
 
 deploy: build
 	@echo ">>> Deploying to $(DEPLOY_USER)@$(DEPLOY_HOST)..."
@@ -65,13 +67,16 @@ deploy: build
 		exit 1; \
 	fi
 	scp -O $(DEPLOY_FILE) $(SERVICE_FILE) $(DEPLOY_USER)@$(DEPLOY_HOST):$(DEPLOY_PATH)/
-	ssh -t $(DEPLOY_USER)@$(DEPLOY_HOST) " \
-		sudo systemctl stop $(SERVICE_NAME); \
-		sudo install -m 0755 $(DEPLOY_PATH)/$(BINARY_NAME) $(REMOTE_DEST)/$(BINARY_NAME) && \
-		sudo install -m 0644 $(DEPLOY_PATH)/$(SERVICE_NAME) $(SYSTEMD_DIR)/$(SERVICE_NAME) && \
-		sudo systemctl daemon-reload && \
-		sudo systemctl enable $(SERVICE_NAME) && \
-		sudo systemctl start $(SERVICE_NAME) && \
+		ssh -t $(DEPLOY_USER)@$(DEPLOY_HOST) " \
+			sudo systemctl stop $(SERVICE_NAME); \
+			sudo mkdir -p $(REMOTE_DEST) $(SYSTEMD_DIR) && \
+			sudo cp $(DEPLOY_PATH)/$(BINARY_NAME) $(REMOTE_DEST)/$(BINARY_NAME) && \
+			sudo chmod 0755 $(REMOTE_DEST)/$(BINARY_NAME) && \
+			sudo cp $(DEPLOY_PATH)/$(SERVICE_NAME) $(SYSTEMD_DIR)/$(SERVICE_NAME) && \
+			sudo chmod 0644 $(SYSTEMD_DIR)/$(SERVICE_NAME) && \
+			sudo systemctl daemon-reload && \
+			sudo systemctl enable $(SERVICE_NAME) && \
+			sudo systemctl start $(SERVICE_NAME) && \
 		rm -f $(DEPLOY_PATH)/$(BINARY_NAME) $(DEPLOY_PATH)/$(SERVICE_NAME) && \
 		echo 'Deploy complete' \
 	"

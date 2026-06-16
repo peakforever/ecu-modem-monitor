@@ -40,7 +40,6 @@ type Engine struct {
 	lookPath       func(string) (string, error)
 	writeFile      func(string, []byte, os.FileMode) error
 	sleep          func(time.Duration)
-	dnsPath        string
 	qmiProfilePath string
 }
 
@@ -63,7 +62,6 @@ func NewEngine(cfg config.Config, logger *slog.Logger) *Engine {
 		lookPath:       exec.LookPath,
 		writeFile:      os.WriteFile,
 		sleep:          time.Sleep,
-		dnsPath:        "/run/ecu-modem-monitor/resolv.conf",
 		qmiProfilePath: "/run/ecu-modem-monitor/qmi-network.conf",
 	}
 }
@@ -199,7 +197,7 @@ func (e *Engine) dialQMI(ctx context.Context, snapshot modem.Snapshot) error {
 			return err
 		}
 	}
-	return e.writeRuntimeDNS(settings)
+	return e.configureRuntimeDNS(ctx, snapshot.Interface, settings)
 }
 
 func isQMINetworkAlreadyStarted(err error) bool {
@@ -282,30 +280,46 @@ func (e *Engine) sendAT(ctx context.Context, input Input, action string, command
 }
 
 func (e *Engine) writeFault(input Input, reason string) error {
-	if e.cfg.FaultLogPath == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(e.cfg.FaultLogPath), 0o755); err != nil {
-		return err
-	}
-	line := fmt.Sprintf("%s state=%s mode=%s failure_count=%d reason=%q last_error=%q\n",
-		time.Now().UTC().Format(time.RFC3339),
-		input.State,
-		input.Snapshot.Mode,
-		input.FailureCount,
-		reason,
-		input.Snapshot.LastError,
+	e.logger.Error("modem recovery fault",
+		"state", input.State,
+		"mode", input.Snapshot.Mode,
+		"failure_count", input.FailureCount,
+		"reason", reason,
+		"last_error", input.Snapshot.LastError,
 	)
-	file, err := os.OpenFile(e.cfg.FaultLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	_, err = file.WriteString(line)
-	return err
+	return nil
 }
 
-func (e *Engine) writeRuntimeDNS(settings qmiSettings) error {
+func (e *Engine) configureRuntimeDNS(ctx context.Context, iface string, settings qmiSettings) error {
+	servers := qmiDNSServers(settings)
+	if len(servers) == 0 {
+		return nil
+	}
+	if _, err := e.lookPath("resolvectl"); err == nil {
+		args := append([]string{"resolvectl", "dns", iface}, servers...)
+		if err := e.commandRunner(ctx, args); err != nil {
+			return fmt.Errorf("QMI dial failed: configure system DNS: %w", err)
+		}
+		if err := e.commandRunner(ctx, []string{"resolvectl", "domain", iface, "~."}); err != nil {
+			return fmt.Errorf("QMI dial failed: configure DNS routing domain: %w", err)
+		}
+		return nil
+	}
+	if _, err := e.lookPath("systemd-resolve"); err == nil {
+		for _, server := range servers {
+			if err := e.commandRunner(ctx, []string{"systemd-resolve", "--interface=" + iface, "--set-dns=" + server}); err != nil {
+				return fmt.Errorf("QMI dial failed: configure system DNS: %w", err)
+			}
+		}
+		if err := e.commandRunner(ctx, []string{"systemd-resolve", "--interface=" + iface, "--set-domain=~."}); err != nil {
+			return fmt.Errorf("QMI dial failed: configure DNS routing domain: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("QMI dial failed: neither resolvectl nor systemd-resolve was found")
+}
+
+func qmiDNSServers(settings qmiSettings) []string {
 	var servers []string
 	if settings.PrimaryDNS != "" {
 		servers = append(servers, settings.PrimaryDNS)
@@ -313,20 +327,7 @@ func (e *Engine) writeRuntimeDNS(settings qmiSettings) error {
 	if settings.SecondaryDNS != "" {
 		servers = append(servers, settings.SecondaryDNS)
 	}
-	if len(servers) == 0 {
-		return nil
-	}
-	path := e.dnsPath
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	var builder strings.Builder
-	for _, server := range servers {
-		builder.WriteString("nameserver ")
-		builder.WriteString(server)
-		builder.WriteByte('\n')
-	}
-	return os.WriteFile(path, []byte(builder.String()), 0o644)
+	return servers
 }
 
 func parseQMISettings(output string) qmiSettings {

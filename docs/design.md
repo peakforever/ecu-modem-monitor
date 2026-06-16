@@ -69,7 +69,7 @@ used when available.
 - Re-dial with `qmicli` and Linux network setup for QMI mode
 - Re-dial with DHCP renewal for ECM mode
 - CFUN reset
-- Persistent fault logging
+- Structured fault logging through `slog`/journald
 
 ## Connection Checks
 
@@ -126,8 +126,8 @@ Hardware faults such as a missing AT port or missing QMI device are reported as
 QMI dialing is implemented inside the Go service and does not require
 `/usr/bin/qmi-dial.sh`. The service starts the IPv4 WDS session, reads current
 settings with `qmicli`, configures the QMI interface IP, default route, and MTU,
-and writes returned DNS servers to
-`/run/ecu-modem-monitor/resolv.conf`.
+and configures returned DNS servers plus the `~.` routing domain through
+`resolvectl`, with `systemd-resolve` as a compatibility fallback.
 
 ## Build and Development Workflow
 

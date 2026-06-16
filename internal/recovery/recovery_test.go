@@ -1,11 +1,13 @@
 package recovery
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,30 @@ import (
 
 type fakeATProber struct {
 	commands []string
+}
+
+func TestWriteFaultUsesStructuredLogger(t *testing.T) {
+	var logOutput bytes.Buffer
+	engine := NewEngine(config.Default(), slog.New(slog.NewTextHandler(&logOutput, nil)))
+	input := Input{
+		State:        "Recovering",
+		FailureCount: 3,
+		Snapshot: modem.Snapshot{
+			Mode:      config.ModeECM,
+			LastError: "AT port not found",
+		},
+	}
+
+	if err := engine.writeFault(input, "CFUN cycle requested but AT port was not found"); err != nil {
+		t.Fatal(err)
+	}
+
+	logText := logOutput.String()
+	for _, want := range []string{"level=ERROR", `msg="modem recovery fault"`, "state=Recovering", "mode=ecm", "failure_count=3", `reason="CFUN cycle requested but AT port was not found"`} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("log output %q does not contain %q", logText, want)
+		}
+	}
 }
 
 func (p *fakeATProber) Probe(ctx context.Context, device string) (bool, error) {
@@ -55,11 +81,15 @@ func TestRecoverUsesDiscoveredATPortForCFUNReset(t *testing.T) {
 
 func TestRecoverQMIDialConfiguresInterface(t *testing.T) {
 	cfg := config.Default()
-	dnsPath := filepath.Join(t.TempDir(), "resolv.conf")
 	var commands []string
 	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	engine.dnsPath = dnsPath
 	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
+	engine.lookPath = func(name string) (string, error) {
+		if name == "resolvectl" {
+			return "/usr/bin/resolvectl", nil
+		}
+		return "", os.ErrNotExist
+	}
 	var rawIPPath string
 	var rawIPValue string
 	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
@@ -114,16 +144,11 @@ MTU: '1500'
 		"[ip addr add 10.10.1.20/30 dev wwan0]",
 		"[ip route replace default via 10.10.1.21 dev wwan0]",
 		"[ip link set dev wwan0 mtu 1500]",
+		"[resolvectl dns wwan0 8.8.8.8 8.8.4.4]",
+		"[resolvectl domain wwan0 ~.]",
 	}
 	if fmt.Sprint(commands) != fmt.Sprint(want) {
 		t.Fatalf("commands = %#v, want %#v", commands, want)
-	}
-	dns, err := os.ReadFile(dnsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(dns) != "nameserver 8.8.8.8\nnameserver 8.8.4.4\n" {
-		t.Fatalf("dns = %q, want primary and secondary nameservers", string(dns))
 	}
 	profile, err := os.ReadFile(engine.qmiProfilePath)
 	if err != nil {
@@ -177,10 +202,8 @@ func TestRecoverQMIDialStopsWhenQMINetworkStartFails(t *testing.T) {
 
 func TestRecoverQMIDialReusesExistingQMINetworkSession(t *testing.T) {
 	cfg := config.Default()
-	dnsPath := filepath.Join(t.TempDir(), "resolv.conf")
 	var commands []string
 	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	engine.dnsPath = dnsPath
 	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
 	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
 		if path == engine.qmiProfilePath {
@@ -218,7 +241,6 @@ func TestRecoverQMIDialCleansStaleQMINetworkSession(t *testing.T) {
 	startCalls := 0
 	settingsCalls := 0
 	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	engine.dnsPath = filepath.Join(t.TempDir(), "resolv.conf")
 	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
 	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
 		if path == engine.qmiProfilePath {
@@ -274,7 +296,6 @@ func TestRecoverQMIDialReplacesTimedOutStaleCID(t *testing.T) {
 	startCalls := 0
 	settingsCalls := 0
 	engine := NewEngine(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	engine.dnsPath = filepath.Join(t.TempDir(), "resolv.conf")
 	engine.qmiProfilePath = filepath.Join(t.TempDir(), "qmi-network.conf")
 	engine.writeFile = func(path string, data []byte, perm os.FileMode) error {
 		if path == engine.qmiProfilePath {
